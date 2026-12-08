@@ -8,6 +8,7 @@ add_triton_library(TritonTransforms
   LoopInvariantCodeMotion.cpp
   LoopPeeling.cpp
   LoopUnroll.cpp
+  PaddingLifetimeLazyReset.cpp
   ReorderBroadcast.cpp
   RewriteTensorDescriptorToPointer.cpp
   ArithTypeConversion.cpp
@@ -18,6 +19,7 @@ add_triton_library(TritonTransforms
   TritonCombineIncGen
 
   LINK_LIBS PUBLIC
+  MLIRMathDialect
   MLIRPass
   MLIRTransformUtils
   MLIRTransforms

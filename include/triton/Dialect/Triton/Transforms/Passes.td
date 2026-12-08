@@ -79,4 +79,37 @@ def TritonLoopAwareCSE : Pass<"triton-loop-aware-cse", "mlir::ModuleOp"> {
   }];
 }
 
+def TritonPaddingLifetimeLazyReset
+    : Pass<"triton-padding-lifetime-lazy-reset", "mlir::ModuleOp"> {
+  let summary = "Padding lifetime analysis and lazy dead-lane zero-reset";
+
+  let description = [{
+    Tracks dead-row zero-preservation across TTIR SSA values via forward
+    dataflow analysis over a 4-level dead-lane lattice, statically proves
+    bitwise safety via backward dead-row liveness from memory exits, and
+    lazily resets dirty or resurrected dead rows back to +0.0 before
+    qualifying wide-tile `tt.dot` power sinks using a 3-tier cost-ordered
+    placement algorithm:
+      - Tier 1: Source repair on `tt.load` missing `other = 0.0` (0 instructions)
+      - Tier 2: 1D absorbing-preimage hoist + LICM (`exp2`/`exp`/`sigmoid`/`softplus`)
+      - Tier 3: Lazy pre-sink min-cut `arith.select` (shared across sibling dots)
+  }];
+
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::math::MathDialect",
+    "mlir::scf::SCFDialect",
+    "mlir::triton::TritonDialect"
+  ];
+
+  let options = [
+    Option<"mode", "mode", "std::string", /*default=*/"\"lazy\"",
+           "Reset placement mode: off, lazy, or eager_2d">,
+    Option<"minTileM", "min-tile-m", "int32_t", /*default=*/"64",
+           "Cost gate: only rewrite tt.dot sinks whose M tile >= min-tile-m">,
+    Option<"dumpDiag", "dump-diag", "bool", /*default=*/"false",
+           "Emit one JSON diagnostic record per analyzed tt.dot to stderr">
+  ];
+}
+
 #endif
