@@ -301,18 +301,14 @@ class CUDABackend(BaseBackend):
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
         passes.ttir.add_loop_unroll(pm)
-        pla_mode = knobs.compilation.padding_lifetime_reset.strip().lower()
-        pla_min_tile_m = knobs.compilation.padding_lifetime_min_tile_m
-        pla_dump_diag = knobs.compilation.padding_lifetime_dump_diag
-        if pla_mode not in ("", "off", "0", "false") or pla_dump_diag:
-            if pla_mode in ("", "0", "false"):
-                pla_mode = "off"
-            passes.ttir.add_padding_lifetime_lazy_reset(
-                pm, pla_mode, pla_min_tile_m, pla_dump_diag
+        if knobs.compilation.dead_lane_default_prop:
+            passes.ttir.add_dead_lane_default_prop(
+                pm,
+                knobs.compilation.dead_lane_default_prop_min_tile_m,
+                knobs.compilation.dead_lane_default_prop_dump_diag,
             )
-            if pla_mode != "off":
-                passes.common.add_canonicalizer(pm)
-                passes.common.add_cse(pm)
+            passes.common.add_canonicalizer(pm)
+            passes.common.add_cse(pm)
         pm.run(mod, 'make_ttir')
         return mod
 

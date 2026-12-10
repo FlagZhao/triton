@@ -369,9 +369,9 @@ class compilation_knobs(base_knobs):
     # We cache the value here to avoid the expensive check on every run.
     instrumentation_mode: str = env_str("TRITON_INSTRUMENTATION_MODE", "").get()
     fpsan_homomorphic_casts: env_bool = env_bool("TRITON_FPSAN_HOMOMORPHIC_CASTS")
-    padding_lifetime_reset: env_str = env_str("TRITON_PADDING_LIFETIME_RESET", "off")
-    padding_lifetime_min_tile_m: env_int = env_int("TRITON_PADDING_LIFETIME_MIN_TILE_M", 64)
-    padding_lifetime_dump_diag: env_bool = env_bool("TRITON_PADDING_LIFETIME_DUMP_DIAG", False)
+    dead_lane_default_prop: env_bool = env_bool("TRITON_DEAD_LANE_DEFAULT_PROP", False)
+    dead_lane_default_prop_min_tile_m: env_int = env_int("TRITON_DEAD_LANE_DEFAULT_PROP_MIN_TILE_M", 64)
+    dead_lane_default_prop_dump_diag: env_bool = env_bool("TRITON_DEAD_LANE_DEFAULT_PROP_DUMP_DIAG", False)
     listener: Union[CompilationListener, None] = None
 
 
