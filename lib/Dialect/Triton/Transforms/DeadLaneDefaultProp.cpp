@@ -1103,7 +1103,8 @@ private:
               res.state = DeadState::DeadResurrected;
             return updateState(ext.getResult(), res);
           }
-        } else if ((sym == "__nv_fmaf" || sym == "__nv_fma") &&
+        } else if ((sym == "__nv_fmaf" || sym == "__nv_fma" ||
+                    sym == "__ocml_fma_f32" || sym == "__ocml_fma_f64") &&
                    ext->getNumOperands() == 3) {
           AbstractVal prod =
               transferMul(getState(ext->getOperand(0)), ext->getOperand(0),
