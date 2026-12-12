@@ -209,39 +209,6 @@ static bool assumesNoInfinity(Operation *op) {
                                             arith::FastMathFlags::ninf);
 }
 
-static Value createSplatConstant(OpBuilder &b, Location loc, Type ty,
-                                 double val, bool isInf = false,
-                                 bool isNeg = false) {
-  Type elemTy = getElementTypeOrSelf(ty);
-  TypedAttr attr;
-  if (auto fltTy = dyn_cast<FloatType>(elemTy)) {
-    const llvm::fltSemantics &sem = fltTy.getFloatSemantics();
-    APFloat apf = isInf ? APFloat::getInf(sem, isNeg)
-                        : (val == 0.0 ? APFloat::getZero(sem, isNeg) : APFloat(val));
-    if (!isInf && val != 0.0) {
-      bool losesInfo = false;
-      apf.convert(sem, APFloat::rmNearestTiesToEven, &losesInfo);
-    }
-    if (auto shaped = dyn_cast<RankedTensorType>(ty))
-      attr = DenseElementsAttr::get(shaped, apf);
-    else
-      attr = FloatAttr::get(fltTy, apf);
-  } else if (auto intTy = dyn_cast<IntegerType>(elemTy)) {
-    APInt api(intTy.getWidth(), static_cast<uint64_t>(val), /*isSigned=*/true);
-    if (auto shaped = dyn_cast<RankedTensorType>(ty))
-      attr = DenseElementsAttr::get(shaped, api);
-    else
-      attr = IntegerAttr::get(intTy, api);
-  } else {
-    llvm_unreachable("Unsupported element type for constant creation");
-  }
-  return arith::ConstantOp::create(b, loc, ty, attr);
-}
-
-static Value createZeroConstant(OpBuilder &b, Location loc, Type ty) {
-  return createSplatConstant(b, loc, ty, 0.0, /*isInf=*/false, /*isNeg=*/false);
-}
-
 //===----------------------------------------------------------------------===//
 // Structural Equivalence & Row Mask Extraction
 //===----------------------------------------------------------------------===//
@@ -279,7 +246,7 @@ static bool exprEquals(Value a, Value b, int depth = 0) {
   b = stripRowShapeWrapper(b);
   if (a == b)
     return true;
-  if (depth > 8)
+  if (depth > 8 || a.getType() != b.getType())
     return false;
 
   if (auto ia = getSplatIntConstant(a)) {
@@ -483,12 +450,15 @@ static RowMaskDesc extractTMARowMask(Value descVal, ValueRange indices,
   if (!descVal || !resultTy || resultTy.getRank() < 2 || indices.empty())
     return desc;
   auto makeDesc = descVal.getDefiningOp<MakeTensorDescOp>();
-  if (!makeDesc || makeDesc.getShape().empty())
+  if (!makeDesc || makeDesc.getShape().size() != indices.size() ||
+      indices.size() < static_cast<size_t>(resultTy.getRank()))
     return desc;
   isZeroPad = (makeDesc.getPadding() == PaddingOption::PAD_ZERO);
   desc.tmaDescOp = makeDesc.getOperation();
-  desc.tmaOffsM = indices[0];
-  desc.tmaShapeM = makeDesc.getShape()[0];
+  // Rank-reducing descriptor accesses drop leading unit block dimensions.
+  size_t rowDim = indices.size() - resultTy.getRank();
+  desc.tmaOffsM = indices[rowDim];
+  desc.tmaShapeM = makeDesc.getShape()[rowDim];
   desc.tileM = resultTy.getShape()[0];
   return desc;
 }
@@ -1271,8 +1241,29 @@ struct SafetyVerdict {
   std::string reason;
 };
 
-static SafetyVerdict checkDeadRowsDiscarded(Value rootVal,
-                                            const RowMaskDesc &mu) {
+// Reduce and scan are marked Pure, but their scalar callbacks may observe
+// intermediate values (including through a tt.call).
+static bool hasObservableCombiner(Region &region, DenseSet<Region *> &visited) {
+  if (!visited.insert(&region).second)
+    return false;
+  return region
+      .walk([&](Operation *op) -> WalkResult {
+        if (auto call = dyn_cast<CallOp>(op)) {
+          auto callee = dyn_cast_or_null<FuncOp>(call.resolveCallable());
+          if (!callee || callee.getBody().empty() ||
+              hasObservableCombiner(callee.getBody(), visited))
+            return WalkResult::interrupt();
+        } else if (!isMemoryEffectFree(op)) {
+          return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
+static SafetyVerdict
+checkDeadRowsDiscarded(Value rootVal, const RowMaskDesc &mu,
+                       DenseSet<Operation *> *affectedDots = nullptr) {
   if (!mu.isValid() || mu.isWildcardZero)
     return {false, "invalid_row_mask"};
 
@@ -1357,6 +1348,11 @@ static SafetyVerdict checkDeadRowsDiscarded(Value rootVal,
         return {false, "escapes_via_print_or_assert"};
 
       // 5. Cross-row mixing checks
+      if (isa<ReduceOp, ScanOp>(user)) {
+        DenseSet<Region *> visitedRegions;
+        if (hasObservableCombiner(user->getRegion(0), visitedRegions))
+          return {false, "observable_combiner"};
+      }
       if (auto redOp = dyn_cast<ReduceOp>(user)) {
         if (redOp.getAxis() == 0)
           return {false, "m_axis_reduce"};
@@ -1397,12 +1393,16 @@ static SafetyVerdict checkDeadRowsDiscarded(Value rootVal,
       if (auto dotOp = dyn_cast<DotOp>(user)) {
         if (opIdx == 1)
           return {false, "dot_contraction_k_use"};
+        if (affectedDots && opIdx == 0)
+          affectedDots->insert(user);
         enqueue(dotOp.getResult());
         continue;
       }
       if (auto dotScaled = dyn_cast<DotScaledOp>(user)) {
         if (opIdx != 2 && (opIdx != 0 || !dotScaled.getLhsKPack()))
           return {false, "dot_scaled_contraction_k_use"};
+        if (affectedDots && opIdx == 0)
+          affectedDots->insert(user);
         enqueue(dotScaled.getResult());
         continue;
       }
@@ -1665,9 +1665,12 @@ static bool isDeadRowNonPos(Value v, const DeadLaneAnalysis &analysis,
   return false;
 }
 
-static bool alreadySatisfiesDemand(Value fill, DeadDemand demand) {
+static bool alreadySatisfiesDemand(Value fill, DeadDemand demand,
+                                   FloatAttr scaledFill = {}) {
   if (!fill)
     return false;
+  if (scaledFill)
+    return getSplatFloatConstant(fill) == scaledFill.getValue();
   switch (demand) {
   case DeadDemand::ExactPosZero:
     return isExactPositiveZero(fill);
@@ -1690,33 +1693,59 @@ static bool alreadySatisfiesDemand(Value fill, DeadDemand demand) {
   return false;
 }
 
-static Value createDemandConstant(OpBuilder &b, Location loc, Type ty,
-                                  DeadDemand demand) {
+static FloatAttr getDemandFill(Type ty, DeadDemand demand) {
   auto fltTy = dyn_cast<FloatType>(getElementTypeOrSelf(ty));
   if (!fltTy)
-    return Value();
+    return {};
+  const auto &sem = fltTy.getFloatSemantics();
   switch (demand) {
   case DeadDemand::ExactPosZero:
   case DeadDemand::NonPos:
-    return createZeroConstant(b, loc, ty);
+    return FloatAttr::get(fltTy, APFloat::getZero(sem));
   case DeadDemand::NegInf:
-    if (!supportsInfinity(fltTy))
-      return Value();
-    return createSplatConstant(b, loc, ty, 0.0, /*isInf=*/true, /*isNeg=*/true);
-  case DeadDemand::NegLarge: {
-    double mag = getLargeFiniteMag(fltTy);
-    if (mag == 0.0)
-      return Value();
-    return createSplatConstant(b, loc, ty, -mag);
-  }
+    return supportsInfinity(fltTy)
+               ? FloatAttr::get(fltTy, APFloat::getInf(sem, true))
+               : FloatAttr{};
+  case DeadDemand::NegLarge:
   case DeadDemand::PosLarge: {
     double mag = getLargeFiniteMag(fltTy);
-    if (mag == 0.0)
-      return Value();
-    return createSplatConstant(b, loc, ty, mag);
+    if (!mag)
+      return {};
+    return FloatAttr::get(fltTy, demand == DeadDemand::NegLarge ? -mag : mag);
   }
   }
-  return Value();
+  llvm_unreachable("unknown dead-lane demand");
+}
+
+// Solve a chain of positive constant scales in the operand's own precision.
+// Round the inverse away from zero, then check every forward rounding as well;
+// a subnormal factor or intermediate could flush to zero on the target.
+static FloatAttr invertFiniteScales(Value &src, FloatAttr target) {
+  SmallVector<APFloat, 4> factors;
+  APFloat fill = target.getValue();
+  while (auto mul = src.getDefiningOp<arith::MulFOp>()) {
+    Value factor = mul.getRhs(), input = mul.getLhs();
+    if (!isSplatFloatPositiveFinite(factor))
+      std::swap(factor, input);
+    auto scale = getSplatFloatConstant(factor);
+    if (!scale || !scale->isNormal() || scale->isNegative())
+      return {};
+    fill.divide(*scale, fill.isNegative() ? APFloat::rmTowardNegative
+                                          : APFloat::rmTowardPositive);
+    if (!fill.isNormal())
+      return {};
+    factors.push_back(*scale);
+    src = input;
+  }
+  APFloat result = fill;
+  for (const APFloat &scale : llvm::reverse(factors)) {
+    result.multiply(scale, APFloat::rmNearestTiesToEven);
+    if (!result.isNormal())
+      return {};
+  }
+  if (result.compareAbsoluteValue(target.getValue()) == APFloat::cmpLessThan)
+    return {};
+  return FloatAttr::get(target.getType(), fill);
 }
 
 static llvm::StringRef demandTag(DeadDemand d) {
@@ -1736,12 +1765,46 @@ static llvm::StringRef demandTag(DeadDemand d) {
 }
 
 struct DefaultPropResult {
-  bool rewritten = false;
+  Value site; // Load/select result or the loop region iter_arg.
+  FloatAttr fill;
   bool alreadySatisfied = false;
+  DenseSet<Operation *> affectedDots;
   RowMaskDesc mask;
   std::string action;
   std::string rewriteLoc;
+
+  bool checkSite(Value candidate, const RowMaskDesc &candidateMask) {
+    affectedDots.clear();
+    return checkDeadRowsDiscarded(candidate, candidateMask, &affectedDots)
+        .discarded;
+  }
 };
+
+// Materialize only after checking the demands of all dots that share the site.
+static void applyDefault(const DefaultPropResult &plan) {
+  Value site = plan.site;
+  auto arg = dyn_cast<BlockArgument>(site);
+  Operation *op = arg ? arg.getOwner()->getParentOp() : site.getDefiningOp();
+  OpBuilder b(op);
+  Location loc = op->getLoc();
+  auto ty = cast<RankedTensorType>(site.getType());
+  Value fill = arith::ConstantOp::create(b, loc, ty,
+                                         DenseElementsAttr::get(ty, plan.fill));
+  if (arg) {
+    auto loop = cast<scf::ForOp>(op);
+    unsigned i = arg.getArgNumber() - 1;
+    Value mask = materializeRowMask1D(b, loc, plan.mask);
+    if (ty.getRank() == 2)
+      mask = ExpandDimsOp::create(b, loc, mask, 1);
+    Value init =
+        arith::SelectOp::create(b, loc, mask, loop.getInitArgs()[i], fill);
+    loop.getInitArgsMutable()[i].assign(init);
+  } else if (auto load = dyn_cast<LoadOp>(op)) {
+    load.getOtherMutable().assign(fill);
+  } else {
+    cast<arith::SelectOp>(op).getFalseValueMutable().assign(fill);
+  }
+}
 
 static void collectScalarTrueConjuncts(Value cond, SmallVectorImpl<Value> &out,
                                        int depth = 0) {
@@ -1864,7 +1927,8 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
                               const DeadLaneAnalysis &analysis,
                               DominanceInfo &domInfo,
                               DenseSet<const void *> &visited, int depth,
-                              DefaultPropResult &out) {
+                              DefaultPropResult &out,
+                              FloatAttr scaledFill = {}) {
   if (!val || depth > 24)
     return false;
   if (forbidInf && demand == DeadDemand::NegInf)
@@ -1874,7 +1938,7 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
 
   // Terminal 1: pre-loop `scf.for` monotone max-accumulator initializer.
   if (auto arg = dyn_cast<BlockArgument>(val)) {
-    if (demand != DeadDemand::PosLarge)
+    if (demand != DeadDemand::PosLarge || scaledFill)
       return false;
     auto forOp = dyn_cast_or_null<scf::ForOp>(arg.getOwner()->getParentOp());
     if (!forOp || arg.getArgNumber() == 0)
@@ -1902,6 +1966,7 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
       return false;
 
     if (isAlreadyPosLargeRowInit(origInit, mu)) {
+      out.site = arg;
       out.alreadySatisfied = true;
       out.mask = mu;
       out.action = "loop_init_pos_large_shared";
@@ -1921,32 +1986,26 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
       return false;
     if (!isMaskInvariantInLoop(mu, forOp) || !maskDominatesOp(mu, forOp, domInfo))
       return false;
-    if (!checkDeadRowsDiscarded(arg, mu).discarded)
+    if (!out.checkSite(arg, mu))
       return false;
 
-    OpBuilder b(forOp);
-    Location loc = forOp.getLoc();
-    Value mask = materializeRowMask1D(b, loc, mu);
-    if (isMx1) {
-      auto mx1BoolTy = RankedTensorType::get({initTy.getShape()[0], 1},
-                                             b.getI1Type());
-      mask = ExpandDimsOp::create(b, loc, mx1BoolTy, mask, 1);
-    }
-    Value large = createDemandConstant(b, loc, initTy, DeadDemand::PosLarge);
-    if (!large)
-      return false;
-    Value newInit = arith::SelectOp::create(b, loc, mask, origInit, large);
-    forOp.getInitArgsMutable()[iterIdx].assign(newInit);
-
-    out.rewritten = true;
+    out.site = arg;
+    out.fill = getDemandFill(initTy, DeadDemand::PosLarge);
     out.mask = mu;
     out.action = "loop_init_pos_large";
-    out.rewriteLoc = "preloop_init@" + locToString(loc);
+    out.rewriteLoc = "preloop_init@" + locToString(forOp.getLoc());
     return true;
   }
 
   Operation *def = val.getDefiningOp();
   if (!def)
+    return false;
+
+  // An inverse scale specifies a concrete value at this type. Only carry it
+  // through operations which preserve that value exactly.
+  if (scaledFill &&
+      !isa<LoadOp, arith::SelectOp, arith::MulFOp, ExpandDimsOp, BroadcastOp,
+           ReshapeOp, AnnotateOp, FpSanBarrierOp>(def))
     return false;
 
   // Sequential scf.for result -> propagate PosLarge into preceding loop.
@@ -1975,7 +2034,7 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
     auto elem = dyn_cast<FloatType>(getElementTypeOrSelf(loadOp.getType()));
     if (!elem)
       return false;
-    if (alreadySatisfiesDemand(loadOp.getOther(), demand))
+    if (alreadySatisfiesDemand(loadOp.getOther(), demand, scaledFill))
       return false;
     // Hardware cp.async (LDGSTS) / TMA only supports zero-fill (`other = +0.0`).
     // Avoid setting a non-zero `other` on 2D+ in-loop loads so software
@@ -1984,29 +2043,16 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
     if (demand != DeadDemand::ExactPosZero && loadTy && loadTy.getRank() >= 2 &&
         loadOp->getParentOfType<scf::ForOp>())
       return false;
-    if (!checkDeadRowsDiscarded(loadOp.getResult(), mu).discarded)
+    if (!out.checkSite(loadOp.getResult(), mu))
       return false;
 
-    OpBuilder b(loadOp);
-    Location loc = loadOp.getLoc();
-    Value fill = createDemandConstant(b, loc, loadOp.getType(), demand);
-    if (!fill)
+    out.fill = scaledFill ? scaledFill : getDemandFill(val.getType(), demand);
+    if (!out.fill)
       return false;
-    if (loadOp.getOther()) {
-      loadOp.getOtherMutable().assign(fill);
-    } else {
-      IRRewriter rewriter(loadOp);
-      auto newLoad = LoadOp::create(rewriter, loc, loadOp.getPtr(),
-                                    loadOp.getMask(), fill,
-                                    loadOp.getIsVolatile());
-      if (auto cp = loadOp.getCachePolicyAttr())
-        newLoad.setCachePolicyAttr(cp);
-      rewriter.replaceOp(loadOp, newLoad.getResult());
-    }
-    out.rewritten = true;
+    out.site = val;
     out.mask = mu;
     out.action = std::string("load_") + demandTag(demand).str();
-    out.rewriteLoc = "load_other@" + locToString(loc);
+    out.rewriteLoc = "load_other@" + locToString(loadOp.getLoc());
     return true;
   }
 
@@ -2018,14 +2064,12 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
     if (isPureRowMask(cond)) {
       RowMaskDesc mu = extractRowMask(cond);
       if (mu.isValid() && !mu.isWildcardZero &&
-          !alreadySatisfiesDemand(fv, demand) &&
-          checkDeadRowsDiscarded(selOp.getResult(), mu).discarded) {
-        OpBuilder b(selOp);
-        Value fill =
-            createDemandConstant(b, selOp.getLoc(), selOp.getType(), demand);
-        if (fill) {
-          selOp.getFalseValueMutable().assign(fill);
-          out.rewritten = true;
+          !alreadySatisfiesDemand(fv, demand, scaledFill) &&
+          out.checkSite(selOp.getResult(), mu)) {
+        out.fill =
+            scaledFill ? scaledFill : getDemandFill(val.getType(), demand);
+        if (out.fill) {
+          out.site = val;
           out.mask = mu;
           out.action = std::string("select_") + demandTag(demand).str();
           out.rewriteLoc = "select_fill@" + locToString(selOp.getLoc());
@@ -2034,6 +2078,8 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
       }
       // Fall through to passthrough rules if not rewritten in-place.
     }
+    if (scaledFill)
+      return false;
     if (alreadySatisfiesDemand(fv, demand)) {
       SmallVector<Value, 4> nextScalars(assumedTrueScalars.begin(),
                                         assumedTrueScalars.end());
@@ -2120,13 +2166,13 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
           FpSanBarrierOp>(def)) {
     return tryDefaultPropRec(def->getOperand(0), demand, muHint, nextForbidInf,
                              assumedTrueScalars, analysis, domInfo, visited,
-                             depth + 1, out);
+                             depth + 1, out, scaledFill);
   }
   if (auto exp = dyn_cast<ExpandDimsOp>(def)) {
     if (exp.getAxis() == 1)
       return tryDefaultPropRec(exp.getSrc(), demand, muHint, nextForbidInf,
                                assumedTrueScalars, analysis, domInfo, visited,
-                               depth + 1, out);
+                               depth + 1, out, scaledFill);
     return false;
   }
   if (auto bcast = dyn_cast<BroadcastOp>(def)) {
@@ -2136,7 +2182,7 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
         srcTy.getShape()[0] == dstTy.getShape()[0] && srcTy.getShape()[1] == 1)
       return tryDefaultPropRec(bcast.getSrc(), demand, muHint, nextForbidInf,
                                assumedTrueScalars, analysis, domInfo, visited,
-                               depth + 1, out);
+                               depth + 1, out, scaledFill);
     return false;
   }
   if (auto resOp = dyn_cast<ReshapeOp>(def)) {
@@ -2149,7 +2195,7 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
           dstTy.getRank() == 1)))
       return tryDefaultPropRec(resOp.getSrc(), demand, muHint, nextForbidInf,
                                assumedTrueScalars, analysis, domInfo, visited,
-                               depth + 1, out);
+                               depth + 1, out, scaledFill);
     return false;
   }
 
@@ -2157,10 +2203,24 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
   if (demand == DeadDemand::ExactPosZero) {
     DeadDemand argDem =
         nextForbidInf ? DeadDemand::NegLarge : DeadDemand::NegInf;
-    if (isExpOrExp2Op(def))
-      return tryDefaultPropRec(def->getOperand(0), argDem, muHint,
-                               nextForbidInf, assumedTrueScalars, analysis,
-                               domInfo, visited, depth + 1, out);
+    if (isExpOrExp2Op(def)) {
+      Value input = def->getOperand(0);
+      FloatAttr target;
+      if (nextForbidInf && input.getDefiningOp<arith::MulFOp>()) {
+        auto ty = cast<FloatType>(getElementTypeOrSelf(input.getType()));
+        if (!supportsInfinity(ty))
+          return false;
+        // One exponent below the halfway point between zero and the smallest
+        // subnormal. Both exp2(x) and exp(x) round to zero here.
+        const auto &sem = ty.getFloatSemantics();
+        int exponent = APFloat::semanticsMinExponent(sem) -
+                       static_cast<int>(APFloat::semanticsPrecision(sem)) - 1;
+        target = FloatAttr::get(ty, static_cast<double>(exponent));
+      }
+      return tryDefaultPropRec(input, argDem, muHint, nextForbidInf,
+                               assumedTrueScalars, analysis, domInfo, visited,
+                               depth + 1, out, target);
+    }
     if (Value sigArg = matchSigmoidArg(val))
       return tryDefaultPropRec(sigArg, argDem, muHint, nextForbidInf,
                                assumedTrueScalars, analysis, domInfo, visited,
@@ -2215,6 +2275,17 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
                             domInfo, visited, depth + 1, out))
         return true;
       return false;
+    }
+    if (demand == DeadDemand::NegLarge || demand == DeadDemand::PosLarge) {
+      Value input = val;
+      auto target =
+          scaledFill ? scaledFill : getDemandFill(val.getType(), demand);
+      if (!target)
+        return false;
+      FloatAttr fill = invertFiniteScales(input, target);
+      return fill && tryDefaultPropRec(input, demand, muHint, nextForbidInf,
+                                       assumedTrueScalars, analysis, domInfo,
+                                       visited, depth + 1, out, fill);
     }
     if (isSplatFloatPositiveFinite(rhs))
       return tryDefaultPropRec(lhs, demand, muHint, nextForbidInf,
@@ -2402,9 +2473,9 @@ struct DeadLaneDefaultPropPass
       return;
 
     DominanceInfo domInfo(funcOp);
-    SmallVector<Operation *, 8> sinks(analysis.dotSinks.begin(),
-                                      analysis.dotSinks.end());
+    ArrayRef<Operation *> sinks = analysis.dotSinks;
 
+    DenseMap<Operation *, DefaultPropResult> plans;
     for (Operation *dotOp : sinks) {
       Value dotA, dotB, dotRes;
       if (auto d = dyn_cast<DotOp>(dotOp)) {
@@ -2459,18 +2530,51 @@ struct DeadLaneDefaultPropPass
       DefaultPropResult propRes;
       if (tryDefaultPropRec(dotA, DeadDemand::ExactPosZero, stA.mask,
                             /*forbidInf=*/false, assumedScalars, analysis,
-                            domInfo, visited, /*depth=*/0, propRes) &&
-          (propRes.rewritten || propRes.alreadySatisfied)) {
-        emitDiagnosticJSON(funcOp, tileM, tileN, tileK, propRes.mask, stA.state,
-                           "DISCARDED", "ok", propRes.action,
-                           propRes.rewriteLoc);
-        if (propRes.rewritten)
-          analysis.run(funcOp);
+                            domInfo, visited, /*depth=*/0, propRes)) {
+        plans.try_emplace(dotOp, std::move(propRes));
       } else {
         emitDiagnosticJSON(funcOp, tileM, tileN, tileK, stA.mask, stA.state,
                            "SKIPPED", "no_zero_overhead_site", "keep",
                            locToString(dotOp->getLoc()));
       }
+    }
+
+    // Working from the original IR also protects clean dots, which have no
+    // rewrite plan. Require agreement before changing any shared default.
+    DenseMap<Value, bool> compatible;
+    for (const auto &[dot, plan] : plans) {
+      if (plan.alreadySatisfied || compatible.count(plan.site))
+        continue;
+      compatible[plan.site] =
+          llvm::all_of(plan.affectedDots, [&](Operation *consumer) {
+            auto it = plans.find(consumer);
+            return it != plans.end() && it->second.site == plan.site &&
+                   it->second.fill == plan.fill &&
+                   masksEquivalent(it->second.mask, plan.mask);
+          });
+    }
+    DenseSet<Value> applied;
+    for (Operation *dot : sinks) {
+      auto it = plans.find(dot);
+      if (it == plans.end())
+        continue;
+      const DefaultPropResult &plan = it->second;
+      bool accepted = plan.alreadySatisfied || compatible.lookup(plan.site);
+      StringRef action = plan.action;
+      if (accepted && !plan.alreadySatisfied) {
+        if (applied.insert(plan.site).second)
+          applyDefault(plan);
+        else if (action == "loop_init_pos_large")
+          action = "loop_init_pos_large_shared";
+      }
+      auto aTy = cast<RankedTensorType>(dot->getOperand(0).getType());
+      auto dTy = cast<RankedTensorType>(dot->getResult(0).getType());
+      emitDiagnosticJSON(funcOp, aTy.getShape()[0], dTy.getShape()[1],
+                         aTy.getShape()[1], plan.mask,
+                         analysis.getState(dot->getOperand(0)).state,
+                         accepted ? "DISCARDED" : "SKIPPED",
+                         accepted ? "ok" : "shared_default_conflict",
+                         accepted ? action : "keep", plan.rewriteLoc);
     }
   }
 

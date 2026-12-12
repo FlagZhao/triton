@@ -510,3 +510,243 @@ tt.func public @small_tile_gate(%x_ptr: tensor<16x64x!tt.ptr<f32>>,
   tt.store %out, %d, %rm2d : tensor<16x64x!tt.ptr<f32>>
   tt.return
 }
+
+// At row 32 and stride 8192, row*stride*stride is negative in i32 and positive in i64.
+// CHECK-LABEL: tt.func public @mask_overflow_width(
+// CHECK: %[[ZERO:.*]] = arith.constant dense<0.000000e+00>
+// CHECK: tt.load %{{.*}}, %{{.*}}, %[[ZERO]] :
+// DIAG: "kernel":"mask_overflow_width"{{.*}}"safety_reason":"store_mask_does_not_imply_row_mask"
+tt.func public @mask_overflow_width(%x_ptr: tensor<64x16x!tt.ptr<f32>>, %w: tensor<16x16xbf16>,
+    %out: tensor<64x16x!tt.ptr<f32>>, %stride: i16, %limit: i16) {
+  %z = arith.constant dense<0.0> : tensor<64x16xf32>
+  %i = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32>
+  %i16 = arith.trunci %i : tensor<64xi32> to tensor<64xi16>
+  %s16 = tt.splat %stride : i16 -> tensor<64xi16>
+  %b16 = tt.splat %limit : i16 -> tensor<64xi16>
+  %i32 = arith.extsi %i16 : tensor<64xi16> to tensor<64xi32>
+  %s32 = arith.extsi %s16 : tensor<64xi16> to tensor<64xi32>
+  %b32 = arith.extsi %b16 : tensor<64xi16> to tensor<64xi32>
+  %u32 = arith.muli %i32, %s32 : tensor<64xi32>
+  %v32 = arith.muli %u32, %s32 : tensor<64xi32>
+  %p32 = arith.cmpi sgt, %v32, %b32 : tensor<64xi32>
+  %r32 = tt.expand_dims %p32 {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %m32 = tt.broadcast %r32 : tensor<64x1xi1> -> tensor<64x16xi1>
+  %i64 = arith.extsi %i16 : tensor<64xi16> to tensor<64xi64>
+  %s64 = arith.extsi %s16 : tensor<64xi16> to tensor<64xi64>
+  %b64 = arith.extsi %b16 : tensor<64xi16> to tensor<64xi64>
+  %u64 = arith.muli %i64, %s64 : tensor<64xi64>
+  %v64 = arith.muli %u64, %s64 : tensor<64xi64>
+  %p64 = arith.cmpi sgt, %v64, %b64 : tensor<64xi64>
+  %r64 = tt.expand_dims %p64 {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %m64 = tt.broadcast %r64 : tensor<64x1xi1> -> tensor<64x16xi1>
+  %x = tt.load %x_ptr, %m32, %z : tensor<64x16x!tt.ptr<f32>>
+  %p = math.exp2 %x : tensor<64x16xf32>
+  %a = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+  %d = tt.dot %a, %w, %z : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  tt.store %out, %d, %m64 : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
+
+// CHECK-LABEL: tt.func public @reduce_with_assert(
+// CHECK: %[[ZERO:.*]] = arith.constant dense<0.000000e+00>
+// CHECK: tt.load %{{.*}}, %{{.*}}, %[[ZERO]] :
+// DIAG: "kernel":"reduce_with_assert"{{.*}}"safety_reason":"observable_combiner"
+tt.func public @reduce_with_assert(%x_ptr: tensor<64x16x!tt.ptr<f32>>, %w: tensor<16x16xbf16>,
+    %out: tensor<64x16x!tt.ptr<f32>>, %rows: tensor<64xi1>) {
+  %z = arith.constant dense<0.0> : tensor<64x16xf32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %mask = tt.broadcast %r : tensor<64x1xi1> -> tensor<64x16xi1>
+  %x = tt.load %x_ptr, %mask, %z : tensor<64x16x!tt.ptr<f32>>
+  %p = math.exp2 %x : tensor<64x16xf32>
+  %a = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+  %d = tt.dot %a, %w, %z : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  %row = "tt.reduce"(%d) <{axis = 1 : i32}> ({
+  ^bb0(%a0: f32, %b0: f32):
+    %zero = arith.constant 0.0 : f32
+    %ok = arith.cmpf ogt, %a0, %zero : f32
+    tt.assert %ok, "expected positive dot input" : i1
+    %sum = arith.addf %a0, %b0 : f32
+    tt.reduce.return %sum : f32
+  }) : (tensor<64x16xf32>) -> tensor<64xf32>
+  %r1 = tt.expand_dims %row {axis = 1 : i32} : tensor<64xf32> -> tensor<64x1xf32>
+  %r2 = tt.broadcast %r1 : tensor<64x1xf32> -> tensor<64x16xf32>
+  tt.store %out, %r2, %mask : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
+
+tt.func private @checked_sum(%a: f32, %b: f32) -> f32 {
+  %zero = arith.constant 0.0 : f32
+  %ok = arith.cmpf ogt, %a, %zero : f32
+  tt.assert %ok, "expected positive scan input" : i1
+  %sum = arith.addf %a, %b : f32
+  tt.return %sum : f32
+}
+
+// CHECK-LABEL: tt.func public @scan_with_assert_in_callee(
+// CHECK: %[[ZERO:.*]] = arith.constant dense<0.000000e+00>
+// CHECK: tt.load %{{.*}}, %{{.*}}, %[[ZERO]] :
+// DIAG: "kernel":"scan_with_assert_in_callee"{{.*}}"safety_reason":"observable_combiner"
+tt.func public @scan_with_assert_in_callee(%x_ptr: tensor<64x16x!tt.ptr<f32>>, %w: tensor<16x16xbf16>,
+    %out: tensor<64x16x!tt.ptr<f32>>, %rows: tensor<64xi1>) {
+  %z = arith.constant dense<0.0> : tensor<64x16xf32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %mask = tt.broadcast %r : tensor<64x1xi1> -> tensor<64x16xi1>
+  %x = tt.load %x_ptr, %mask, %z : tensor<64x16x!tt.ptr<f32>>
+  %p = math.exp2 %x : tensor<64x16xf32>
+  %a = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+  %d = tt.dot %a, %w, %z : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  %prefix = "tt.scan"(%d) <{axis = 1 : i32, reverse = false}> ({
+  ^bb0(%a0: f32, %b0: f32):
+    %sum = tt.call @checked_sum(%a0, %b0) : (f32, f32) -> f32
+    tt.scan.return %sum : f32
+  }) : (tensor<64x16xf32>) -> tensor<64x16xf32>
+  tt.store %out, %prefix, %mask : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
+
+// A scale of 2^-64 needs a fill of -151 * 2^64 to reach the f32 underflow bound.
+// CHECK-LABEL: tt.func public @finite_scaled_exp(
+// CHECK: %[[FILL:.*]] = arith.constant dense<-2.78545836E+21>
+// CHECK: tt.load %{{.*}}, %{{.*}}, %[[FILL]] :
+// DIAG: "kernel":"finite_scaled_exp"{{.*}}"action":"load_neg_large"
+tt.func public @finite_scaled_exp(%x_ptr: tensor<64x16x!tt.ptr<f32>>, %w: tensor<16x16xbf16>,
+    %out: tensor<64x16x!tt.ptr<f32>>, %rows: tensor<64xi1>) {
+  %z = arith.constant dense<0.0> : tensor<64x16xf32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %mask = tt.broadcast %r : tensor<64x1xi1> -> tensor<64x16xi1>
+  %x = tt.load %x_ptr, %mask, %z : tensor<64x16x!tt.ptr<f32>>
+  %scale = arith.constant dense<0x1F800000> : tensor<64x16xf32>
+  %scaled = arith.mulf %scale, %x : tensor<64x16xf32>
+  %p = math.exp2 %scaled fastmath<ninf> : tensor<64x16xf32>
+  %a = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+  %d = tt.dot %a, %w, %z : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  tt.store %out, %d, %mask : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
+
+// Even the largest finite f32 cannot produce a sufficiently negative exponent.
+// CHECK-LABEL: tt.func public @finite_scale_out_of_range(
+// CHECK: %[[ZERO:.*]] = arith.constant dense<0.000000e+00>
+// CHECK: tt.load %{{.*}}, %{{.*}}, %[[ZERO]] :
+// DIAG: "kernel":"finite_scale_out_of_range"{{.*}}"action":"keep"
+tt.func public @finite_scale_out_of_range(%x_ptr: tensor<64x16x!tt.ptr<f32>>, %w: tensor<16x16xbf16>,
+    %out: tensor<64x16x!tt.ptr<f32>>, %rows: tensor<64xi1>) {
+  %z = arith.constant dense<0.0> : tensor<64x16xf32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %mask = tt.broadcast %r : tensor<64x1xi1> -> tensor<64x16xi1>
+  %x = tt.load %x_ptr, %mask, %z : tensor<64x16x!tt.ptr<f32>>
+  %scale = arith.constant dense<0x00800000> : tensor<64x16xf32>
+  %scaled = arith.mulf %scale, %x : tensor<64x16xf32>
+  %p = math.exp2 %scaled fastmath<ninf> : tensor<64x16xf32>
+  %a = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+  %d = tt.dot %a, %w, %z : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  tt.store %out, %d, %mask : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
+
+// CHECK-LABEL: tt.func public @conflicting_shared_load(
+// CHECK: %[[ZERO:.*]] = arith.constant dense<0.000000e+00>
+// CHECK: tt.load %{{.*}}, %{{.*}}, %[[ZERO]] :
+// DIAG: "kernel":"conflicting_shared_load"{{.*}}"safety_reason":"shared_default_conflict"
+tt.func public @conflicting_shared_load(%x_ptr: tensor<64x16x!tt.ptr<f32>>, %w: tensor<16x16xbf16>,
+    %out: tensor<64x16x!tt.ptr<f32>>, %rows: tensor<64xi1>) {
+  %z = arith.constant dense<0.0> : tensor<64x16xf32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %mask = tt.broadcast %r : tensor<64x1xi1> -> tensor<64x16xi1>
+  %x = tt.load %x_ptr, %mask, %z : tensor<64x16x!tt.ptr<f32>>
+  %raw = arith.truncf %x : tensor<64x16xf32> to tensor<64x16xbf16>
+  %first = tt.dot %raw, %w, %z : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  %p = math.exp2 %x : tensor<64x16xf32>
+  %a = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+  %d = tt.dot %a, %w, %first : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  tt.store %out, %d, %mask : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
+
+// Two different proposals for the same dirty load must both be rejected.
+// CHECK-LABEL: tt.func public @conflicting_dirty_shared_load(
+// CHECK: %[[ONE:.*]] = arith.constant dense<1.000000e+00>
+// CHECK-NEXT: {{.*}}tt.load %{{.*}}, %{{.*}}, %[[ONE]] :
+// DIAG-COUNT-2: "kernel":"conflicting_dirty_shared_load"{{.*}}"safety_reason":"shared_default_conflict"
+tt.func public @conflicting_dirty_shared_load(%x_ptr: tensor<64x16x!tt.ptr<f32>>, %w: tensor<16x16xbf16>,
+    %out: tensor<64x16x!tt.ptr<f32>>, %rows: tensor<64xi1>) {
+  %z = arith.constant dense<0.0> : tensor<64x16xf32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %mask = tt.broadcast %r : tensor<64x1xi1> -> tensor<64x16xi1>
+  %one = arith.constant dense<1.0> : tensor<64x16xf32>
+  %x = tt.load %x_ptr, %mask, %one : tensor<64x16x!tt.ptr<f32>>
+  %raw = arith.truncf %x : tensor<64x16xf32> to tensor<64x16xbf16>
+  %first = tt.dot %raw, %w, %z : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  %p = math.exp2 %x : tensor<64x16xf32>
+  %a = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+  %d = tt.dot %a, %w, %first : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  tt.store %out, %d, %mask : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
+
+// CHECK-LABEL: tt.func public @compatible_shared_load(
+// CHECK: %[[FILL:.*]] = arith.constant dense<0xFF800000>
+// CHECK-NEXT: {{.*}}tt.load %{{.*}}, %{{.*}}, %[[FILL]] :
+// CHECK-NOT: dense<0xFF800000>
+// CHECK: tt.return
+tt.func public @compatible_shared_load(%x_ptr: tensor<64x16x!tt.ptr<f32>>, %w: tensor<16x16xbf16>,
+    %out: tensor<64x16x!tt.ptr<f32>>, %rows: tensor<64xi1>) {
+  %z = arith.constant dense<0.0> : tensor<64x16xf32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %mask = tt.broadcast %r : tensor<64x1xi1> -> tensor<64x16xi1>
+  %x = tt.load %x_ptr, %mask, %z : tensor<64x16x!tt.ptr<f32>>
+  %p = math.exp2 %x : tensor<64x16xf32>
+  %a = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+  %d = tt.dot %a, %w, %z : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  %w2 = arith.negf %w : tensor<16x16xbf16>
+  %d2 = tt.dot %a, %w2, %d : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  tt.store %out, %d2, %mask : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
+
+// The row extent and offset are on descriptor axis 1 after dropping the unit batch dimension.
+// CHECK-LABEL: tt.func public @rank_reduced_descriptor(
+// CHECK-SAME: %[[NROWS:[^:]+]]: i32, %[[OFFSET:[^:]+]]: i32
+// CHECK: tt.splat %[[OFFSET]]
+// CHECK: tt.splat %[[NROWS]]
+// CHECK: arith.select
+// CHECK: scf.for
+// DIAG: "kernel":"rank_reduced_descriptor"{{.*}}"action":"loop_init_pos_large"
+tt.func public @rank_reduced_descriptor(%base: !tt.ptr<bf16>, %nrows: i32, %offset: i32,
+    %w: tensor<16x16xbf16>, %out: tensor<64x16x!tt.ptr<f32>>, %steps: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c16 = arith.constant 16 : i32
+  %s1 = arith.constant 1 : i64
+  %s16 = arith.constant 16 : i64
+  %s1024 = arith.constant 1024 : i64
+  %desc = tt.make_tensor_descriptor %base, [%c1, %nrows, %c16], [%s1024, %s16, %s1] : <bf16>, <1x64x16xbf16>
+  %q = tt.descriptor_load %desc[%c0, %offset, %c0] : !tt.tensordesc<1x64x16xbf16> -> tensor<64x16xbf16>
+  %z = arith.constant dense<0.0> : tensor<64x16xf32>
+  %ninf = arith.constant dense<0xFF800000> : tensor<64xf32>
+  %result:2 = scf.for %i = %c0 to %steps step %c1 iter_args(%prev = %ninf, %acc = %z) -> (tensor<64xf32>, tensor<64x16xf32>) : i32 {
+    %score = tt.dot %q, %w, %z : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+    %max = "tt.reduce"(%score) <{axis = 1 : i32}> ({
+    ^bb0(%a: f32, %b: f32):
+      %m = arith.maxnumf %a, %b : f32
+      tt.reduce.return %m : f32
+    }) : (tensor<64x16xf32>) -> tensor<64xf32>
+    %next = arith.maxnumf %prev, %max : tensor<64xf32>
+    %m1 = tt.expand_dims %next {axis = 1 : i32} : tensor<64xf32> -> tensor<64x1xf32>
+    %m2 = tt.broadcast %m1 : tensor<64x1xf32> -> tensor<64x16xf32>
+    %shift = arith.subf %score, %m2 : tensor<64x16xf32>
+    %p = math.exp2 %shift : tensor<64x16xf32>
+    %a = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+    %d = tt.dot %a, %w, %acc : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+    scf.yield %next, %d : tensor<64xf32>, tensor<64x16xf32>
+  }
+  %local = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32>
+  %off = tt.splat %offset : i32 -> tensor<64xi32>
+  %row = arith.addi %local, %off : tensor<64xi32>
+  %bound = tt.splat %nrows : i32 -> tensor<64xi32>
+  %valid = arith.cmpi slt, %row, %bound : tensor<64xi32>
+  %rm = tt.expand_dims %valid {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %mask = tt.broadcast %rm : tensor<64x1xi1> -> tensor<64x16xi1>
+  tt.store %out, %result#1, %mask : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
