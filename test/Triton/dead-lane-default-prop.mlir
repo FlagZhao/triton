@@ -750,3 +750,146 @@ tt.func public @rank_reduced_descriptor(%base: !tt.ptr<bf16>, %nrows: i32, %offs
   tt.store %out, %result#1, %mask : tensor<64x16x!tt.ptr<f32>>
   tt.return
 }
+
+// 2D Mx1 row predicate (`offs[:, None] < N`) on load/O store must match 1D
+// predicate (`offs < N`) on LSE store while preserving element-width checks.
+// CHECK-LABEL: tt.func public @mx1_vs_1d_row_mask_lse_store(
+// CHECK: %[[POSL:.*]] = arith.constant dense<1.000000e+20> : tensor<64xf32>
+// CHECK: %[[INIT:.*]] = arith.select %{{.*}}, %{{.*}}, %[[POSL]] : tensor<64xi1>, tensor<64xf32>
+// CHECK: scf.for %{{.*}} iter_args(%{{.*}} = %[[INIT]],
+// DIAG: "kernel":"mx1_vs_1d_row_mask_lse_store"{{.*}}"action":"loop_init_pos_large"
+tt.func public @mx1_vs_1d_row_mask_lse_store(%q_ptr: tensor<64x16x!tt.ptr<bf16>>, %k: tensor<16x16xbf16>,
+    %v: tensor<16x16xbf16>, %out: tensor<64x16x!tt.ptr<f32>>, %lse_out: tensor<64x!tt.ptr<f32>>, %steps: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %zbf16 = arith.constant dense<0.0> : tensor<64x16xbf16>
+  %zf32 = arith.constant dense<0.0> : tensor<64x16xf32>
+  %ninf = arith.constant dense<0xFF800000> : tensor<64xf32>
+  %c40_1d = arith.constant dense<40> : tensor<64xi32>
+  %c40_2d = arith.constant dense<40> : tensor<64x1xi32>
+  %offs = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32>
+  %offs_2d = tt.expand_dims %offs {axis = 1 : i32} : tensor<64xi32> -> tensor<64x1xi32>
+  %mask_2d_1 = arith.cmpi slt, %offs_2d, %c40_2d : tensor<64x1xi32>
+  %mask_2d = tt.broadcast %mask_2d_1 : tensor<64x1xi1> -> tensor<64x16xi1>
+  %mask_1d = arith.cmpi slt, %offs, %c40_1d : tensor<64xi32>
+  %q = tt.load %q_ptr, %mask_2d, %zbf16 : tensor<64x16x!tt.ptr<bf16>>
+  %res:2 = scf.for %i = %c0 to %steps step %c1 iter_args(%m = %ninf, %acc = %zf32) -> (tensor<64xf32>, tensor<64x16xf32>) : i32 {
+    %s = tt.dot %q, %k, %zf32 : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+    %rm = "tt.reduce"(%s) <{axis = 1 : i32}> ({
+    ^bb0(%a: f32, %b: f32):
+      %mx = arith.maxnumf %a, %b : f32
+      tt.reduce.return %mx : f32
+    }) : (tensor<64x16xf32>) -> tensor<64xf32>
+    %nm = arith.maxnumf %m, %rm : tensor<64xf32>
+    %m1 = tt.expand_dims %nm {axis = 1 : i32} : tensor<64xf32> -> tensor<64x1xf32>
+    %m2 = tt.broadcast %m1 : tensor<64x1xf32> -> tensor<64x16xf32>
+    %sh = arith.subf %s, %m2 : tensor<64x16xf32>
+    %p = math.exp2 %sh : tensor<64x16xf32>
+    %pb = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+    %d = tt.dot %pb, %v, %acc : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+    scf.yield %nm, %d : tensor<64xf32>, tensor<64x16xf32>
+  }
+  tt.store %out, %res#1, %mask_2d : tensor<64x16x!tt.ptr<f32>>
+  tt.store %lse_out, %res#0, %mask_1d : tensor<64x!tt.ptr<f32>>
+  tt.return
+}
+
+// Scaled max accumulator (`exp2(scores - m_new * LOG2E)`) must still propagate
+// the inverted positive finite fill into the pre-loop `scf.for` initializer.
+// CHECK-LABEL: tt.func public @scaled_max_accumulator_log2e(
+// CHECK: %[[FILL:.*]] = arith.constant dense<6.931472{{.*}}E+19> : tensor<64xf32>
+// CHECK: %[[INIT:.*]] = arith.select %{{.*}}, %{{.*}}, %[[FILL]] : tensor<64xi1>, tensor<64xf32>
+// CHECK: scf.for %{{.*}} iter_args(%{{.*}} = %[[INIT]],
+// DIAG: "kernel":"scaled_max_accumulator_log2e"{{.*}}"action":"loop_init_pos_large"
+tt.func public @scaled_max_accumulator_log2e(%q_ptr: tensor<64x16x!tt.ptr<bf16>>, %k: tensor<16x16xbf16>,
+    %v: tensor<16x16xbf16>, %out: tensor<64x16x!tt.ptr<f32>>, %rows: tensor<64xi1>, %steps: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %zbf16 = arith.constant dense<0.0> : tensor<64x16xbf16>
+  %zf32 = arith.constant dense<0.0> : tensor<64x16xf32>
+  %ninf = arith.constant dense<0xFF800000> : tensor<64xf32>
+  %log2e = arith.constant dense<1.44269502> : tensor<64x16xf32>
+  %r1 = tt.expand_dims %rows {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %mask = tt.broadcast %r1 : tensor<64x1xi1> -> tensor<64x16xi1>
+  %q = tt.load %q_ptr, %mask, %zbf16 : tensor<64x16x!tt.ptr<bf16>>
+  %res:2 = scf.for %i = %c0 to %steps step %c1 iter_args(%m = %ninf, %acc = %zf32) -> (tensor<64xf32>, tensor<64x16xf32>) : i32 {
+    %s = tt.dot %q, %k, %zf32 : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+    %rm = "tt.reduce"(%s) <{axis = 1 : i32}> ({
+    ^bb0(%a: f32, %b: f32):
+      %mx = arith.maxnumf %a, %b : f32
+      tt.reduce.return %mx : f32
+    }) : (tensor<64x16xf32>) -> tensor<64xf32>
+    %nm = arith.maxnumf %m, %rm : tensor<64xf32>
+    %m1 = tt.expand_dims %nm {axis = 1 : i32} : tensor<64xf32> -> tensor<64x1xf32>
+    %m2 = tt.broadcast %m1 : tensor<64x1xf32> -> tensor<64x16xf32>
+    %m2s = arith.mulf %m2, %log2e : tensor<64x16xf32>
+    %sh = arith.subf %s, %m2s : tensor<64x16xf32>
+    %p = math.exp2 %sh : tensor<64x16xf32>
+    %pb = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+    %d = tt.dot %pb, %v, %acc : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+    scf.yield %nm, %d : tensor<64xf32>, tensor<64x16xf32>
+  }
+  tt.store %out, %res#1, %mask : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
+
+// A non-dot side user carrying fastmath<ninf> must block injecting -inf.
+// CHECK-LABEL: tt.func public @side_ninf_user_blocks_neginf(
+// CHECK: %[[ZERO:.*]] = arith.constant dense<0.000000e+00>
+// CHECK: tt.load %{{.*}}, %{{.*}}, %[[ZERO]] :
+// DIAG: "kernel":"side_ninf_user_blocks_neginf"{{.*}}"action":"keep"
+tt.func public @side_ninf_user_blocks_neginf(%x_ptr: tensor<64x16x!tt.ptr<f32>>, %w: tensor<16x16xbf16>,
+    %out: tensor<64x16x!tt.ptr<f32>>, %rows: tensor<64xi1>) {
+  %z = arith.constant dense<0.0> : tensor<64x16xf32>
+  %one = arith.constant dense<1.0> : tensor<64x16xf32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %mask = tt.broadcast %r : tensor<64x1xi1> -> tensor<64x16xi1>
+  %x = tt.load %x_ptr, %mask, %z : tensor<64x16x!tt.ptr<f32>>
+  %p = math.exp2 %x : tensor<64x16xf32>
+  %a = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+  %d = tt.dot %a, %w, %z : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  %side = arith.addf %x, %one fastmath<ninf> : tensor<64x16xf32>
+  %tot = arith.addf %d, %side : tensor<64x16xf32>
+  tt.store %out, %tot, %mask : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
+
+// A side fptosi user would produce poison on -inf; must not rewrite.
+// CHECK-LABEL: tt.func public @fptosi_side_user_blocks_rewrite(
+// CHECK: %[[ZERO:.*]] = arith.constant dense<0.000000e+00>
+// CHECK: tt.load %{{.*}}, %{{.*}}, %[[ZERO]] :
+// DIAG: "kernel":"fptosi_side_user_blocks_rewrite"{{.*}}"action":"keep"
+tt.func public @fptosi_side_user_blocks_rewrite(%x_ptr: tensor<64x16x!tt.ptr<f32>>, %w: tensor<16x16xbf16>,
+    %out: tensor<64x16x!tt.ptr<f32>>, %iout: tensor<64x16x!tt.ptr<i32>>, %rows: tensor<64xi1>) {
+  %z = arith.constant dense<0.0> : tensor<64x16xf32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %mask = tt.broadcast %r : tensor<64x1xi1> -> tensor<64x16xi1>
+  %x = tt.load %x_ptr, %mask, %z : tensor<64x16x!tt.ptr<f32>>
+  %p = math.exp2 %x : tensor<64x16xf32>
+  %a = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+  %d = tt.dot %a, %w, %z : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  %xi = arith.fptosi %x : tensor<64x16xf32> to tensor<64x16xi32>
+  tt.store %out, %d, %mask : tensor<64x16x!tt.ptr<f32>>
+  tt.store %iout, %xi, %mask : tensor<64x16x!tt.ptr<i32>>
+  tt.return
+}
+
+// A positive subnormal scale could flush to 0.0 under FTZ, turning -inf * scale into NaN.
+// CHECK-LABEL: tt.func public @subnormal_scale_blocks_neginf(
+// CHECK: %[[ZERO:.*]] = arith.constant dense<0.000000e+00>
+// CHECK: tt.load %{{.*}}, %{{.*}}, %[[ZERO]] :
+// DIAG: "kernel":"subnormal_scale_blocks_neginf"{{.*}}"action":"keep"
+tt.func public @subnormal_scale_blocks_neginf(%x_ptr: tensor<64x16x!tt.ptr<f32>>, %w: tensor<16x16xbf16>,
+    %out: tensor<64x16x!tt.ptr<f32>>, %rows: tensor<64xi1>) {
+  %z = arith.constant dense<0.0> : tensor<64x16xf32>
+  %sub = arith.constant dense<0x00000001> : tensor<64x16xf32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %mask = tt.broadcast %r : tensor<64x1xi1> -> tensor<64x16xi1>
+  %x = tt.load %x_ptr, %mask, %z : tensor<64x16x!tt.ptr<f32>>
+  %scaled = arith.mulf %x, %sub : tensor<64x16xf32>
+  %p = math.exp2 %scaled : tensor<64x16xf32>
+  %a = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+  %d = tt.dot %a, %w, %z : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  tt.store %out, %d, %mask : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
