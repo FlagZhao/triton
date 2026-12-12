@@ -301,6 +301,14 @@ class CUDABackend(BaseBackend):
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
         passes.ttir.add_loop_unroll(pm)
+        if knobs.compilation.dead_lane_default_prop:
+            passes.ttir.add_dead_lane_default_prop(
+                pm,
+                knobs.compilation.dead_lane_default_prop_min_tile_m,
+                knobs.compilation.dead_lane_default_prop_dump_diag,
+            )
+            passes.common.add_canonicalizer(pm)
+            passes.common.add_cse(pm)
         pm.run(mod, 'make_ttir')
         return mod
 

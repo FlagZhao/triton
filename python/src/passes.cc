@@ -47,6 +47,15 @@ void init_triton_passes_ttir(py::module_ &m) {
   ADD_PASS_WRAPPER_0("add_loop_unroll", createTritonLoopUnroll);
   ADD_PASS_WRAPPER_0("add_triton_licm", createTritonLoopInvariantCodeMotion);
   ADD_PASS_WRAPPER_0("add_loop_aware_cse", createTritonLoopAwareCSE);
+  m.def(
+      "add_dead_lane_default_prop",
+      [](mlir::PassManager &pm, int32_t minTileM, bool dumpDiag) {
+        TritonDeadLaneDefaultPropOptions options;
+        options.minTileM = minTileM;
+        options.dumpDiag = dumpDiag;
+        pm.addPass(createTritonDeadLaneDefaultProp(options));
+      },
+      py::arg("pm"), py::arg("min_tile_m") = 64, py::arg("dump_diag") = false);
   ADD_PASS_OPTION_WRAPPER_4("add_convert_to_ttgpuir",
                             createConvertTritonToTritonGPU, const std::string &,
                             int, int, int);

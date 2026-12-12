@@ -79,4 +79,36 @@ def TritonLoopAwareCSE : Pass<"triton-loop-aware-cse", "mlir::ModuleOp"> {
   }];
 }
 
+def TritonDeadLaneDefaultProp
+    : Pass<"triton-dead-lane-default-prop", "mlir::ModuleOp"> {
+  let summary = "Backward dead-lane default-value propagation for MMA sinks";
+
+  let description = [{
+    Propagates a +0.0 dead-row demand backwards from qualifying `tt.dot` /
+    `tt.dot_scaled` A-operands across zero-preserving ops, absorbing
+    nonlinearities (`exp`, `exp2`, `sigmoid`, `softplus`, ReLU), affine
+    offsets, and monotone max `scf.for` accumulators, rewriting only existing
+    zero-loop-overhead default sites after statically proving dead rows are
+    discarded at memory exits:
+      - `tt.load` `other` padding value (preserving `cp.async` zero-fill on 2D+
+        in-loop loads),
+      - pure-row `arith.select` fallback value,
+      - pre-loop `scf.for` `iter_arg` initializer for monotone max accumulators.
+  }];
+
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::math::MathDialect",
+    "mlir::scf::SCFDialect",
+    "mlir::triton::TritonDialect"
+  ];
+
+  let options = [
+    Option<"minTileM", "min-tile-m", "int32_t", /*default=*/"64",
+           "Cost gate: only analyze tt.dot sinks whose M tile >= min-tile-m">,
+    Option<"dumpDiag", "dump-diag", "bool", /*default=*/"false",
+           "Emit one JSON diagnostic record per analyzed tt.dot to stderr">
+  ];
+}
+
 #endif
