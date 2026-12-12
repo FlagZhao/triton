@@ -239,6 +239,20 @@ static Value stripRowShapeWrapper(Value v) {
   return v;
 }
 
+static bool sameElementAndRowShape(Type a, Type b) {
+  if (a == b)
+    return true;
+  auto ta = dyn_cast<RankedTensorType>(a);
+  auto tb = dyn_cast<RankedTensorType>(b);
+  if (!ta || !tb || ta.getElementType() != tb.getElementType())
+    return false;
+  auto isRowShape = [](RankedTensorType t) {
+    return t.getRank() == 1 || (t.getRank() == 2 && t.getShape()[1] == 1);
+  };
+  return isRowShape(ta) && isRowShape(tb) &&
+         ta.getShape()[0] == tb.getShape()[0];
+}
+
 static bool exprEquals(Value a, Value b, int depth = 0) {
   if (!a || !b)
     return false;
@@ -246,7 +260,7 @@ static bool exprEquals(Value a, Value b, int depth = 0) {
   b = stripRowShapeWrapper(b);
   if (a == b)
     return true;
-  if (depth > 8 || a.getType() != b.getType())
+  if (depth > 8 || !sameElementAndRowShape(a.getType(), b.getType()))
     return false;
 
   if (auto ia = getSplatIntConstant(a)) {
@@ -447,7 +461,7 @@ static RowMaskDesc extractTMARowMask(Value descVal, ValueRange indices,
                                      bool &isZeroPad) {
   RowMaskDesc desc;
   isZeroPad = true;
-  if (!descVal || !resultTy || resultTy.getRank() < 2 || indices.empty())
+  if (!descVal || !resultTy || resultTy.getRank() != 2 || indices.empty())
     return desc;
   auto makeDesc = descVal.getDefiningOp<MakeTensorDescOp>();
   if (!makeDesc || makeDesc.getShape().size() != indices.size() ||
@@ -1131,6 +1145,20 @@ private:
           res.mask = r.mask;
           return updateState(op->getResult(0), res);
         }
+        // min(0.0, c) with c < 0 (including -inf) is c != 0.0; do not let
+        // latticeJoin treat isNonPosConst as DeadZero.
+        if (l.state == DeadState::DeadZero && l.mask.isValid() &&
+            !l.mask.isWildcardZero && r.isNonPosConst && !r.isWildcardZero()) {
+          res.state = DeadState::DeadResurrected;
+          res.mask = l.mask;
+          return updateState(op->getResult(0), res);
+        }
+        if (r.state == DeadState::DeadZero && r.mask.isValid() &&
+            !r.mask.isWildcardZero && l.isNonPosConst && !l.isWildcardZero()) {
+          res.state = DeadState::DeadResurrected;
+          res.mask = r.mask;
+          return updateState(op->getResult(0), res);
+        }
       }
       return updateState(op->getResult(0), latticeJoin(l, r));
     }
@@ -1253,7 +1281,7 @@ static bool hasObservableCombiner(Region &region, DenseSet<Region *> &visited) {
           if (!callee || callee.getBody().empty() ||
               hasObservableCombiner(callee.getBody(), visited))
             return WalkResult::interrupt();
-        } else if (!isMemoryEffectFree(op)) {
+        } else if (isa<ElementwiseInlineAsmOp>(op) || !isMemoryEffectFree(op)) {
           return WalkResult::interrupt();
         }
         return WalkResult::advance();
@@ -1263,7 +1291,8 @@ static bool hasObservableCombiner(Region &region, DenseSet<Region *> &visited) {
 
 static SafetyVerdict
 checkDeadRowsDiscarded(Value rootVal, const RowMaskDesc &mu,
-                       DenseSet<Operation *> *affectedDots = nullptr) {
+                       DenseSet<Operation *> *affectedDots = nullptr,
+                       bool injectInf = false) {
   if (!mu.isValid() || mu.isWildcardZero)
     return {false, "invalid_row_mask"};
 
@@ -1337,7 +1366,9 @@ checkDeadRowsDiscarded(Value rootVal, const RowMaskDesc &mu,
       if (isa<AtomicCASOp, DescriptorReduceOp, DescriptorScatterOp>(user))
         return {false, "unmasked_atomic_or_scatter"};
 
-      // 4. Opaque calls, inline asm, returns, prints, asserts
+      // 4. Opaque calls, inline asm, returns, prints, asserts, ninf hazards
+      if (injectInf && assumesNoInfinity(user))
+        return {false, "ninf_user_sees_inf"};
       if (isa<CallOp, func::CallOp>(user))
         return {false, "opaque_call"};
       if (isa<ElementwiseInlineAsmOp>(user))
@@ -1463,7 +1494,9 @@ checkDeadRowsDiscarded(Value rootVal, const RowMaskDesc &mu,
         enqueue(extElem.getResult());
         continue;
       }
-      if (user->hasTrait<OpTrait::Elementwise>() && isMemoryEffectFree(user)) {
+      if (user->hasTrait<OpTrait::Elementwise>() && isMemoryEffectFree(user) &&
+          !isa<arith::FPToSIOp, arith::FPToUIOp, arith::DivSIOp, arith::DivUIOp,
+               arith::RemSIOp, arith::RemUIOp>(user)) {
         for (Value r : user->getResults())
           enqueue(r);
         continue;
@@ -1773,9 +1806,11 @@ struct DefaultPropResult {
   std::string action;
   std::string rewriteLoc;
 
-  bool checkSite(Value candidate, const RowMaskDesc &candidateMask) {
+  bool checkSite(Value candidate, const RowMaskDesc &candidateMask,
+                 bool injectInf = false) {
     affectedDots.clear();
-    return checkDeadRowsDiscarded(candidate, candidateMask, &affectedDots)
+    return checkDeadRowsDiscarded(candidate, candidateMask, &affectedDots,
+                                  injectInf)
         .discarded;
   }
 };
@@ -1908,11 +1943,13 @@ static bool isMonotoneMaxPreserving(Value v, Value arg, RowMaskDesc &mu,
   return false;
 }
 
-static bool isAlreadyPosLargeRowInit(Value initVal, const RowMaskDesc &mu) {
+static bool isAlreadyPosLargeRowInit(Value initVal, const RowMaskDesc &mu,
+                                     FloatAttr scaledFill = {}) {
   auto sel = initVal.getDefiningOp<arith::SelectOp>();
   if (!sel)
     return false;
-  if (!alreadySatisfiesDemand(sel.getFalseValue(), DeadDemand::PosLarge))
+  if (!alreadySatisfiesDemand(sel.getFalseValue(), DeadDemand::PosLarge,
+                              scaledFill))
     return false;
   if (!isPureRowMask(sel.getCondition()))
     return false;
@@ -1938,7 +1975,7 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
 
   // Terminal 1: pre-loop `scf.for` monotone max-accumulator initializer.
   if (auto arg = dyn_cast<BlockArgument>(val)) {
-    if (demand != DeadDemand::PosLarge || scaledFill)
+    if (demand != DeadDemand::PosLarge)
       return false;
     auto forOp = dyn_cast_or_null<scf::ForOp>(arg.getOwner()->getParentOp());
     if (!forOp || arg.getArgNumber() == 0)
@@ -1955,6 +1992,8 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
     auto fltTy = dyn_cast<FloatType>(initTy.getElementType());
     if (!fltTy || getLargeFiniteMag(fltTy) == 0.0)
       return false;
+    if (scaledFill && scaledFill.getType() != fltTy)
+      return false;
 
     auto yieldOp = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
     Value yielded = yieldOp.getOperand(iterIdx);
@@ -1965,7 +2004,7 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
     if (!mu.isValid() || mu.isWildcardZero)
       return false;
 
-    if (isAlreadyPosLargeRowInit(origInit, mu)) {
+    if (isAlreadyPosLargeRowInit(origInit, mu, scaledFill)) {
       out.site = arg;
       out.alreadySatisfied = true;
       out.mask = mu;
@@ -1978,7 +2017,7 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
       if (isa<scf::ForOp>(prevRes.getOwner())) {
         return tryDefaultPropRec(origInit, DeadDemand::PosLarge, mu, forbidInf,
                                  assumedTrueScalars, analysis, domInfo, visited,
-                                 depth + 1, out);
+                                 depth + 1, out, scaledFill);
       }
     }
 
@@ -1990,7 +2029,7 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
       return false;
 
     out.site = arg;
-    out.fill = getDemandFill(initTy, DeadDemand::PosLarge);
+    out.fill = scaledFill ? scaledFill : getDemandFill(initTy, DeadDemand::PosLarge);
     out.mask = mu;
     out.action = "loop_init_pos_large";
     out.rewriteLoc = "preloop_init@" + locToString(forOp.getLoc());
@@ -2003,10 +2042,15 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
 
   // An inverse scale specifies a concrete value at this type. Only carry it
   // through operations which preserve that value exactly.
-  if (scaledFill &&
-      !isa<LoadOp, arith::SelectOp, arith::MulFOp, ExpandDimsOp, BroadcastOp,
-           ReshapeOp, AnnotateOp, FpSanBarrierOp>(def))
-    return false;
+  if (scaledFill) {
+    bool exactForPosLarge =
+        demand == DeadDemand::PosLarge &&
+        isa<arith::MaxNumFOp, arith::MaximumFOp, scf::ForOp>(def);
+    if (!exactForPosLarge &&
+        !isa<LoadOp, arith::SelectOp, arith::MulFOp, ExpandDimsOp, BroadcastOp,
+             ReshapeOp, AnnotateOp, FpSanBarrierOp>(def))
+      return false;
+  }
 
   // Sequential scf.for result -> propagate PosLarge into preceding loop.
   if (auto prevFor = dyn_cast<scf::ForOp>(def)) {
@@ -2014,7 +2058,7 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
       unsigned resIdx = cast<OpResult>(val).getResultNumber();
       return tryDefaultPropRec(prevFor.getRegionIterArg(resIdx), demand, muHint,
                                forbidInf, assumedTrueScalars, analysis, domInfo,
-                               visited, depth + 1, out);
+                               visited, depth + 1, out, scaledFill);
     }
     return false;
   }
@@ -2043,12 +2087,14 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
     if (demand != DeadDemand::ExactPosZero && loadTy && loadTy.getRank() >= 2 &&
         loadOp->getParentOfType<scf::ForOp>())
       return false;
-    if (!out.checkSite(loadOp.getResult(), mu))
+    FloatAttr fill =
+        scaledFill ? scaledFill : getDemandFill(val.getType(), demand);
+    if (!fill)
+      return false;
+    if (!out.checkSite(loadOp.getResult(), mu, fill.getValue().isInfinity()))
       return false;
 
-    out.fill = scaledFill ? scaledFill : getDemandFill(val.getType(), demand);
-    if (!out.fill)
-      return false;
+    out.fill = fill;
     out.site = val;
     out.mask = mu;
     out.action = std::string("load_") + demandTag(demand).str();
@@ -2063,42 +2109,42 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
     Value fv = selOp.getFalseValue();
     if (isPureRowMask(cond)) {
       RowMaskDesc mu = extractRowMask(cond);
-      if (mu.isValid() && !mu.isWildcardZero &&
+      FloatAttr fill =
+          scaledFill ? scaledFill : getDemandFill(val.getType(), demand);
+      if (fill && mu.isValid() && !mu.isWildcardZero &&
           !alreadySatisfiesDemand(fv, demand, scaledFill) &&
-          out.checkSite(selOp.getResult(), mu)) {
-        out.fill =
-            scaledFill ? scaledFill : getDemandFill(val.getType(), demand);
-        if (out.fill) {
-          out.site = val;
-          out.mask = mu;
-          out.action = std::string("select_") + demandTag(demand).str();
-          out.rewriteLoc = "select_fill@" + locToString(selOp.getLoc());
-          return true;
-        }
+          out.checkSite(selOp.getResult(), mu, fill.getValue().isInfinity())) {
+        out.fill = fill;
+        out.site = val;
+        out.mask = mu;
+        out.action = std::string("select_") + demandTag(demand).str();
+        out.rewriteLoc = "select_fill@" + locToString(selOp.getLoc());
+        return true;
       }
       // Fall through to passthrough rules if not rewritten in-place.
     }
-    if (scaledFill)
-      return false;
-    if (alreadySatisfiesDemand(fv, demand)) {
-      SmallVector<Value, 4> nextScalars(assumedTrueScalars.begin(),
-                                        assumedTrueScalars.end());
-      if (demand == DeadDemand::ExactPosZero)
-        collectScalarTrueConjuncts(cond, nextScalars);
-      return tryDefaultPropRec(tv, demand, muHint, nextForbidInf, nextScalars,
-                               analysis, domInfo, visited, depth + 1, out);
-    }
-    if (alreadySatisfiesDemand(tv, demand))
-      return tryDefaultPropRec(fv, demand, muHint, nextForbidInf,
-                               assumedTrueScalars, analysis, domInfo, visited,
-                               depth + 1, out);
-    if (Value sc = getUniformScalarCond(cond)) {
-      if (llvm::is_contained(assumedTrueScalars, sc))
-        return tryDefaultPropRec(tv, demand, muHint, nextForbidInf,
+    if (!scaledFill) {
+      if (alreadySatisfiesDemand(fv, demand)) {
+        SmallVector<Value, 4> nextScalars(assumedTrueScalars.begin(),
+                                          assumedTrueScalars.end());
+        if (demand == DeadDemand::ExactPosZero)
+          collectScalarTrueConjuncts(cond, nextScalars);
+        return tryDefaultPropRec(tv, demand, muHint, nextForbidInf, nextScalars,
+                                 analysis, domInfo, visited, depth + 1, out);
+      }
+      if (alreadySatisfiesDemand(tv, demand))
+        return tryDefaultPropRec(fv, demand, muHint, nextForbidInf,
                                  assumedTrueScalars, analysis, domInfo, visited,
                                  depth + 1, out);
+      if (Value sc = getUniformScalarCond(cond)) {
+        if (llvm::is_contained(assumedTrueScalars, sc))
+          return tryDefaultPropRec(tv, demand, muHint, nextForbidInf,
+                                   assumedTrueScalars, analysis, domInfo,
+                                   visited, depth + 1, out);
+      }
     }
     // `-inf` guard idiom for PosLarge (e.g. `select(m == -inf, 0.0, m)`).
+    // Any positive normal `scaledFill` is also strictly != -inf.
     if (demand == DeadDemand::PosLarge) {
       if (auto cmp = cond.getDefiningOp<arith::CmpFOp>()) {
         auto pred = cmp.getPredicate();
@@ -2151,11 +2197,11 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
         if (xVal && cmpFalseForPosLarge && fv == xVal)
           return tryDefaultPropRec(xVal, demand, muHint, nextForbidInf,
                                    assumedTrueScalars, analysis, domInfo,
-                                   visited, depth + 1, out);
+                                   visited, depth + 1, out, scaledFill);
         if (xVal && cmpTrueForPosLarge && tv == xVal)
           return tryDefaultPropRec(xVal, demand, muHint, nextForbidInf,
                                    assumedTrueScalars, analysis, domInfo,
-                                   visited, depth + 1, out);
+                                   visited, depth + 1, out, scaledFill);
       }
     }
     return false;
@@ -2205,8 +2251,48 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
         nextForbidInf ? DeadDemand::NegLarge : DeadDemand::NegInf;
     if (isExpOrExp2Op(def)) {
       Value input = def->getOperand(0);
+      auto feedsThroughMul = [](Value v) {
+        while (v) {
+          if (v.getDefiningOp<arith::MulFOp>())
+            return true;
+          if (auto exp = v.getDefiningOp<ExpandDimsOp>()) {
+            if (exp.getAxis() == 1) {
+              v = exp.getSrc();
+              continue;
+            }
+          }
+          if (auto bcast = v.getDefiningOp<BroadcastOp>()) {
+            auto sTy = dyn_cast<RankedTensorType>(bcast.getSrc().getType());
+            auto dTy = dyn_cast<RankedTensorType>(bcast.getType());
+            if (sTy && dTy && sTy.getRank() == 2 && dTy.getRank() == 2 &&
+                sTy.getShape()[0] == dTy.getShape()[0] &&
+                sTy.getShape()[1] == 1) {
+              v = bcast.getSrc();
+              continue;
+            }
+          }
+          if (auto res = v.getDefiningOp<ReshapeOp>()) {
+            auto sTy = dyn_cast<RankedTensorType>(res.getSrc().getType());
+            auto dTy = dyn_cast<RankedTensorType>(res.getType());
+            if (sTy && dTy && sTy.getShape()[0] == dTy.getShape()[0] &&
+                ((sTy.getRank() == 1 && dTy.getRank() == 2 &&
+                  dTy.getShape()[1] == 1) ||
+                 (sTy.getRank() == 2 && sTy.getShape()[1] == 1 &&
+                  dTy.getRank() == 1))) {
+              v = res.getSrc();
+              continue;
+            }
+          }
+          if (isa_and_nonnull<AnnotateOp, FpSanBarrierOp>(v.getDefiningOp())) {
+            v = v.getDefiningOp()->getOperand(0);
+            continue;
+          }
+          break;
+        }
+        return false;
+      };
       FloatAttr target;
-      if (nextForbidInf && input.getDefiningOp<arith::MulFOp>()) {
+      if (nextForbidInf && feedsThroughMul(input)) {
         auto ty = cast<FloatType>(getElementTypeOrSelf(input.getType()));
         if (!supportsInfinity(ty))
           return false;
@@ -2287,11 +2373,20 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
                                        assumedTrueScalars, analysis, domInfo,
                                        visited, depth + 1, out, fill);
     }
-    if (isSplatFloatPositiveFinite(rhs))
+    auto isSafePosScale = [&](Value v) {
+      if (demand == DeadDemand::NegInf) {
+        // Under FTZ, a positive subnormal flushes to 0.0 and (-inf) * 0.0 -> NaN.
+        if (auto apf = getSplatFloatConstant(v))
+          return apf->isNormal() && !apf->isNegative();
+        return false;
+      }
+      return isSplatFloatPositiveFinite(v);
+    };
+    if (isSafePosScale(rhs))
       return tryDefaultPropRec(lhs, demand, muHint, nextForbidInf,
                                assumedTrueScalars, analysis, domInfo, visited,
                                depth + 1, out);
-    if (isSplatFloatPositiveFinite(lhs))
+    if (isSafePosScale(lhs))
       return tryDefaultPropRec(rhs, demand, muHint, nextForbidInf,
                                assumedTrueScalars, analysis, domInfo, visited,
                                depth + 1, out);
@@ -2318,7 +2413,7 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
             (muHint.isValid() && !muHint.isWildcardZero) ? muHint : m;
         if (tryDefaultPropRec(lhs, DeadDemand::PosLarge, nextMu, nextForbidInf,
                               assumedTrueScalars, analysis, domInfo, visited,
-                              depth + 1, out))
+                              depth + 1, out, scaledFill))
           return true;
       }
       RowMaskDesc m2;
@@ -2327,7 +2422,7 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
             (muHint.isValid() && !muHint.isWildcardZero) ? muHint : m2;
         if (tryDefaultPropRec(rhs, DeadDemand::PosLarge, nextMu, nextForbidInf,
                               assumedTrueScalars, analysis, domInfo, visited,
-                              depth + 1, out))
+                              depth + 1, out, scaledFill))
           return true;
       }
     }
