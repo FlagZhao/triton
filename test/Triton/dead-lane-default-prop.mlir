@@ -893,3 +893,175 @@ tt.func public @subnormal_scale_blocks_neginf(%x_ptr: tensor<64x16x!tt.ptr<f32>>
   tt.store %out, %d, %mask : tensor<64x16x!tt.ptr<f32>>
   tt.return
 }
+
+// Multi-block CFG with early return (`cf.cond_br` -> ^bb1 tt.return, ^bb2 body):
+// DeadLaneAnalysis must traverse reachable blocks in RPO, not only entry block.
+// CHECK-LABEL: tt.func public @multiblock_early_return_softmax(
+// CHECK: cf.cond_br %{{.*}}, ^bb1, ^bb2
+// CHECK: ^bb2:
+// CHECK: %[[POSL:.*]] = arith.constant dense<1.000000e+20> : tensor<64xf32>
+// CHECK: %[[INITM:.*]] = arith.select %{{.*}}, %{{.*}}, %[[POSL]] : tensor<64xi1>, tensor<64xf32>
+// CHECK: scf.for %{{.*}} iter_args(%{{.*}} = %[[INITM]],
+// DIAG: "kernel":"multiblock_early_return_softmax"{{.*}}"action":"loop_init_pos_large"
+tt.func public @multiblock_early_return_softmax(
+    %q_ptr: tensor<64x16x!tt.ptr<bf16>>, %k: tensor<16x16xbf16>,
+    %v: tensor<16x16xbf16>, %out: tensor<64x16x!tt.ptr<f32>>,
+    %rows: tensor<64xi1>, %skip: i1, %steps: i32) {
+  cf.cond_br %skip, ^bb1, ^bb2
+^bb1:
+  tt.return
+^bb2:
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %zbf16 = arith.constant dense<0.0> : tensor<64x16xbf16>
+  %zf32 = arith.constant dense<0.0> : tensor<64x16xf32>
+  %ninf = arith.constant dense<0xFF800000> : tensor<64xf32>
+  %r1 = tt.expand_dims %rows {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %mask = tt.broadcast %r1 : tensor<64x1xi1> -> tensor<64x16xi1>
+  %q = tt.load %q_ptr, %mask, %zbf16 : tensor<64x16x!tt.ptr<bf16>>
+  %res:2 = scf.for %i = %c0 to %steps step %c1 iter_args(%m = %ninf, %acc = %zf32) -> (tensor<64xf32>, tensor<64x16xf32>) : i32 {
+    %s = tt.dot %q, %k, %zf32 : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+    %rm = "tt.reduce"(%s) <{axis = 1 : i32}> ({
+    ^bb0(%a: f32, %b: f32):
+      %mx = arith.maxnumf %a, %b : f32
+      tt.reduce.return %mx : f32
+    }) : (tensor<64x16xf32>) -> tensor<64xf32>
+    %nm = arith.maxnumf %m, %rm : tensor<64xf32>
+    %m1 = tt.expand_dims %nm {axis = 1 : i32} : tensor<64xf32> -> tensor<64x1xf32>
+    %m2 = tt.broadcast %m1 : tensor<64x1xf32> -> tensor<64x16xf32>
+    %sh = arith.subf %s, %m2 : tensor<64x16xf32>
+    %p = math.exp2 %sh : tensor<64x16xf32>
+    %pb = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+    %d = tt.dot %pb, %v, %acc : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+    scf.yield %nm, %d : tensor<64xf32>, tensor<64x16xf32>
+  }
+  tt.store %out, %res#1, %mask : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
+
+// Compound `andi` 1D row mask inside `tt.expand_dims` + score masking to -inf
+// (vLLM triton_decode_attention idiom where dead rows compute exp(-inf - -inf) = NaN).
+// `collectRowConjuncts` must decompose `andi` through `expand_dims`, and pre-loop
+// `m_i = where(row_mask, -inf, +1e20)` turns dead rows into exp(-inf - +1e20) = +0.0.
+// CHECK-LABEL: tt.func public @compound_andi_mask_neginf_nan_resurrection(
+// CHECK: %[[POSL:.*]] = arith.constant dense<1.000000e+20> : tensor<64xf32>
+// CHECK: %[[MCOMB:.*]] = arith.andi
+// CHECK: %[[INITM:.*]] = arith.select %[[MCOMB]], %{{.*}}, %[[POSL]] : tensor<64xi1>, tensor<64xf32>
+// CHECK: scf.for %{{.*}} iter_args(%{{.*}} = %[[INITM]],
+// DIAG: "kernel":"compound_andi_mask_neginf_nan_resurrection"{{.*}}"action":"loop_init_pos_large"
+tt.func public @compound_andi_mask_neginf_nan_resurrection(
+    %q_ptr: tensor<64x16x!tt.ptr<bf16>>, %k: tensor<16x16xbf16>,
+    %v: tensor<16x16xbf16>, %out: tensor<64x16x!tt.ptr<f32>>,
+    %lse_out: tensor<64x!tt.ptr<f32>>,
+    %r_a: tensor<64xi1>, %r_b: tensor<64xi1>, %col_mask: tensor<1x16xi1>,
+    %steps: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %zbf16 = arith.constant dense<0.0> : tensor<64x16xbf16>
+  %zf32 = arith.constant dense<0.0> : tensor<64x16xf32>
+  %ninf1d = arith.constant dense<0xFF800000> : tensor<64xf32>
+  %ninf2d = arith.constant dense<0xFF800000> : tensor<64x16xf32>
+  %row_mask = arith.andi %r_a, %r_b : tensor<64xi1>
+  %rm1 = tt.expand_dims %row_mask {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %rm2d = tt.broadcast %rm1 : tensor<64x1xi1> -> tensor<64x16xi1>
+  %cm2d = tt.broadcast %col_mask : tensor<1x16xi1> -> tensor<64x16xi1>
+  %rc2d = arith.andi %rm2d, %cm2d : tensor<64x16xi1>
+  %q = tt.load %q_ptr, %rm2d, %zbf16 : tensor<64x16x!tt.ptr<bf16>>
+  %res:2 = scf.for %i = %c0 to %steps step %c1 iter_args(%m = %ninf1d, %acc = %zf32) -> (tensor<64xf32>, tensor<64x16xf32>) : i32 {
+    %s0 = tt.dot %q, %k, %zf32 : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+    %s = arith.select %rc2d, %s0, %ninf2d : tensor<64x16xi1>, tensor<64x16xf32>
+    %rm = "tt.reduce"(%s) <{axis = 1 : i32}> ({
+    ^bb0(%a: f32, %b: f32):
+      %mx = arith.maxnumf %a, %b : f32
+      tt.reduce.return %mx : f32
+    }) : (tensor<64x16xf32>) -> tensor<64xf32>
+    %nm = arith.maxnumf %m, %rm : tensor<64xf32>
+    %m1 = tt.expand_dims %nm {axis = 1 : i32} : tensor<64xf32> -> tensor<64x1xf32>
+    %m2 = tt.broadcast %m1 : tensor<64x1xf32> -> tensor<64x16xf32>
+    %sh = arith.subf %s, %m2 : tensor<64x16xf32>
+    %p = math.exp %sh : tensor<64x16xf32>
+    %pb = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+    %d = tt.dot %pb, %v, %acc : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+    scf.yield %nm, %d : tensor<64xf32>, tensor<64x16xf32>
+  }
+  tt.store %out, %res#1, %rm2d : tensor<64x16x!tt.ptr<f32>>
+  tt.store %lse_out, %res#0, %row_mask : tensor<64x!tt.ptr<f32>>
+  tt.return
+}
+
+// Multi-block CFG merge where row mask is defined inside a non-dominating branch:
+// safety check must reject passing dead rows across cf.br into ^bb3.
+// CHECK-LABEL: tt.func public @negative_cfg_non_dominating_mask_merge(
+// CHECK: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<64x16xf32>
+// CHECK: tt.load %{{.*}}, %{{.*}}, %[[ZERO]] : tensor<64x16x!tt.ptr<f32>>
+// DIAG: "kernel":"negative_cfg_non_dominating_mask_merge"{{.*}}"safety_reason":"cfg_branch_mask_not_dominating"
+tt.func public @negative_cfg_non_dominating_mask_merge(
+    %x_ptr: tensor<64x16x!tt.ptr<f32>>, %w: tensor<16x16xbf16>,
+    %out: tensor<64x16x!tt.ptr<f32>>, %valid_ptr: !tt.ptr<i32>, %cond: i1) {
+  %z = arith.constant dense<0.0> : tensor<64x16xf32>
+  cf.cond_br %cond, ^bb1, ^bb2
+^bb1:
+  %v = tt.load %valid_ptr : !tt.ptr<i32>
+  %idx = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+  %vs = tt.splat %v : i32 -> tensor<64xi32>
+  %rm = arith.cmpi slt, %idx, %vs : tensor<64xi32>
+  %rm1 = tt.expand_dims %rm {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %rm2d = tt.broadcast %rm1 : tensor<64x1xi1> -> tensor<64x16xi1>
+  %x = tt.load %x_ptr, %rm2d, %z : tensor<64x16x!tt.ptr<f32>>
+  %p = math.exp2 %x : tensor<64x16xf32>
+  %a = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+  %d = tt.dot %a, %w, %z : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+  cf.br ^bb3(%d, %rm2d : tensor<64x16xf32>, tensor<64x16xi1>)
+^bb2:
+  %t = arith.constant dense<true> : tensor<64x16xi1>
+  cf.br ^bb3(%z, %t : tensor<64x16xf32>, tensor<64x16xi1>)
+^bb3(%merged: tensor<64x16xf32>, %m: tensor<64x16xi1>):
+  tt.store %out, %merged, %m : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}
+
+// Already-clean unified_attention idiom: scores masked to -inf on dead rows
+// AND safe_m_j = select(m_j > -inf, m_j, 0.0), so exp(-inf - 0.0) = +0.0.
+// DeadNegInf lattice must prove the PV dot is DEAD_ZERO (no redundant rewrite).
+// CHECK-LABEL: tt.func public @clean_unified_attention_neginf_safe_max(
+// CHECK-NOT: dense<1.000000e+20>
+// CHECK: tt.return
+// DIAG: "kernel":"clean_unified_attention_neginf_safe_max"{{.*}}"taint_state":"DEAD_ZERO"{{.*}}"action":"keep_clean"
+tt.func public @clean_unified_attention_neginf_safe_max(
+    %q_ptr: tensor<64x16x!tt.ptr<bf16>>, %k: tensor<16x16xbf16>,
+    %v: tensor<16x16xbf16>, %out: tensor<64x16x!tt.ptr<f32>>,
+    %rows: tensor<64xi1>, %col_mask: tensor<1x16xi1>, %steps: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %zbf16 = arith.constant dense<0.0> : tensor<64x16xbf16>
+  %zf32 = arith.constant dense<0.0> : tensor<64x16xf32>
+  %z1d = arith.constant dense<0.0> : tensor<64xf32>
+  %ninf1d = arith.constant dense<0xFF800000> : tensor<64xf32>
+  %ninf2d = arith.constant dense<0xFF800000> : tensor<64x16xf32>
+  %rm1 = tt.expand_dims %rows {axis = 1 : i32} : tensor<64xi1> -> tensor<64x1xi1>
+  %rm2d = tt.broadcast %rm1 : tensor<64x1xi1> -> tensor<64x16xi1>
+  %cm2d = tt.broadcast %col_mask : tensor<1x16xi1> -> tensor<64x16xi1>
+  %rc2d = arith.andi %rm2d, %cm2d : tensor<64x16xi1>
+  %q = tt.load %q_ptr, %rm2d, %zbf16 : tensor<64x16x!tt.ptr<bf16>>
+  %res:2 = scf.for %i = %c0 to %steps step %c1 iter_args(%m = %ninf1d, %acc = %zf32) -> (tensor<64xf32>, tensor<64x16xf32>) : i32 {
+    %s0 = tt.dot %q, %k, %zf32 : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+    %s = arith.select %rc2d, %s0, %ninf2d : tensor<64x16xi1>, tensor<64x16xf32>
+    %rm = "tt.reduce"(%s) <{axis = 1 : i32}> ({
+    ^bb0(%a: f32, %b: f32):
+      %mx = arith.maxnumf %a, %b : f32
+      tt.reduce.return %mx : f32
+    }) : (tensor<64x16xf32>) -> tensor<64xf32>
+    %nm = arith.maxnumf %m, %rm : tensor<64xf32>
+    %gt = arith.cmpf ogt, %nm, %ninf1d : tensor<64xf32>
+    %safe_m = arith.select %gt, %nm, %z1d : tensor<64xi1>, tensor<64xf32>
+    %m1 = tt.expand_dims %safe_m {axis = 1 : i32} : tensor<64xf32> -> tensor<64x1xf32>
+    %m2 = tt.broadcast %m1 : tensor<64x1xf32> -> tensor<64x16xf32>
+    %sh = arith.subf %s, %m2 : tensor<64x16xf32>
+    %p = math.exp %sh : tensor<64x16xf32>
+    %pb = arith.truncf %p : tensor<64x16xf32> to tensor<64x16xbf16>
+    %d = tt.dot %pb, %v, %acc : tensor<64x16xbf16> * tensor<16x16xbf16> -> tensor<64x16xf32>
+    scf.yield %nm, %d : tensor<64xf32>, tensor<64x16xf32>
+  }
+  tt.store %out, %res#1, %rm2d : tensor<64x16x!tt.ptr<f32>>
+  tt.return
+}

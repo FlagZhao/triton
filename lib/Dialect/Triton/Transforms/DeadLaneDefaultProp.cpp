@@ -24,6 +24,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/Transforms/Passes.h"
@@ -31,6 +32,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/JSON.h"
@@ -56,9 +58,10 @@ namespace {
 enum class DeadState : uint8_t {
   Bot = 0,
   DeadZero = 1,
-  DeadResurrected = 2,
-  DeadDirty = 3,
-  Unknown = 4,
+  DeadNegInf = 2,
+  DeadResurrected = 3,
+  DeadDirty = 4,
+  Unknown = 5,
 };
 
 static llvm::StringRef stateToString(DeadState s) {
@@ -67,6 +70,8 @@ static llvm::StringRef stateToString(DeadState s) {
     return "BOT";
   case DeadState::DeadZero:
     return "DEAD_ZERO";
+  case DeadState::DeadNegInf:
+    return "DEAD_NEG_INF";
   case DeadState::DeadResurrected:
     return "DEAD_RESURRECTED";
   case DeadState::DeadDirty:
@@ -104,6 +109,9 @@ struct AbstractVal {
   // True for splat constants <= 0 (including -inf) so max(-inf, 0) = 0 works
   // across scf.for iter_args.
   bool isNonPosConst = false;
+  // True specifically for splat -inf constants so max(-inf, -inf) = -inf stays
+  // DeadNegInf across scf.for iter_args.
+  bool isNegInfConst = false;
 
   bool isWildcardZero() const {
     return state == DeadState::DeadZero && mask.isWildcardZero;
@@ -409,6 +417,14 @@ static void collectRowConjuncts(Value v, SmallVectorImpl<Value> &out) {
     return;
 
   if (rtt.getRank() == 1) {
+    if (auto res = v.getDefiningOp<ReshapeOp>()) {
+      auto srcTy = dyn_cast<RankedTensorType>(res.getSrc().getType());
+      if (srcTy && srcTy.getRank() == 2 &&
+          srcTy.getShape()[0] == rtt.getShape()[0] && srcTy.getShape()[1] == 1) {
+        collectRowConjuncts(res.getSrc(), out);
+        return;
+      }
+    }
     for (Value existing : out)
       if (exprEquals(existing, v))
         return;
@@ -420,15 +436,23 @@ static void collectRowConjuncts(Value v, SmallVectorImpl<Value> &out) {
     int64_t dim0 = rtt.getShape()[0];
     int64_t dim1 = rtt.getShape()[1];
     if (dim1 == 1) {
-      Value canon = v;
       if (auto exp = v.getDefiningOp<ExpandDimsOp>()) {
-        if (exp.getAxis() == 1)
-          canon = exp.getSrc();
+        if (exp.getAxis() == 1) {
+          collectRowConjuncts(exp.getSrc(), out);
+          return;
+        }
+      }
+      if (auto res = v.getDefiningOp<ReshapeOp>()) {
+        auto srcTy = dyn_cast<RankedTensorType>(res.getSrc().getType());
+        if (srcTy && srcTy.getRank() == 1 && srcTy.getShape()[0] == dim0) {
+          collectRowConjuncts(res.getSrc(), out);
+          return;
+        }
       }
       for (Value existing : out)
-        if (exprEquals(existing, canon))
+        if (exprEquals(existing, v))
           return;
-      out.push_back(canon);
+      out.push_back(v);
       return;
     }
     // 2D MxN mask: only row-broadcasts (from Mx1) are row masks.
@@ -619,7 +643,8 @@ static std::string locToString(Location loc) {
 //===----------------------------------------------------------------------===//
 
 static bool abstractValEquals(const AbstractVal &a, const AbstractVal &b) {
-  if (a.state != b.state || a.isNonPosConst != b.isNonPosConst)
+  if (a.state != b.state || a.isNonPosConst != b.isNonPosConst ||
+      a.isNegInfConst != b.isNegInfConst)
     return false;
   if (a.mask.isValid() != b.mask.isValid())
     return false;
@@ -634,6 +659,20 @@ static AbstractVal latticeJoin(const AbstractVal &a, const AbstractVal &b) {
   if (b.state == DeadState::Bot)
     return a;
 
+  if (a.isNegInfConst && b.state == DeadState::DeadNegInf && b.mask.isValid() &&
+      !b.mask.isWildcardZero) {
+    AbstractVal res = b;
+    res.isNonPosConst = true;
+    res.isNegInfConst = true;
+    return res;
+  }
+  if (b.isNegInfConst && a.state == DeadState::DeadNegInf && a.mask.isValid() &&
+      !a.mask.isWildcardZero) {
+    AbstractVal res = a;
+    res.isNonPosConst = true;
+    res.isNegInfConst = true;
+    return res;
+  }
   if (a.isNonPosConst && b.state == DeadState::DeadZero && b.mask.isValid() &&
       !b.mask.isWildcardZero) {
     AbstractVal res = b;
@@ -651,6 +690,7 @@ static AbstractVal latticeJoin(const AbstractVal &a, const AbstractVal &b) {
     AbstractVal unk;
     unk.state = DeadState::Unknown;
     unk.isNonPosConst = a.isNonPosConst && b.isNonPosConst;
+    unk.isNegInfConst = a.isNegInfConst && b.isNegInfConst;
     return unk;
   }
 
@@ -669,10 +709,16 @@ static AbstractVal latticeJoin(const AbstractVal &a, const AbstractVal &b) {
   }
 
   AbstractVal res;
-  res.state = static_cast<DeadState>(
-      std::max(static_cast<uint8_t>(a.state), static_cast<uint8_t>(b.state)));
+  if ((a.state == DeadState::DeadZero && b.state == DeadState::DeadNegInf) ||
+      (a.state == DeadState::DeadNegInf && b.state == DeadState::DeadZero)) {
+    res.state = DeadState::DeadResurrected;
+  } else {
+    res.state = static_cast<DeadState>(
+        std::max(static_cast<uint8_t>(a.state), static_cast<uint8_t>(b.state)));
+  }
   res.mask = mask;
   res.isNonPosConst = a.isNonPosConst && b.isNonPosConst;
+  res.isNegInfConst = a.isNegInfConst && b.isNegInfConst;
   return res;
 }
 
@@ -686,7 +732,86 @@ public:
     dotSinks.clear();
     if (funcOp.getBody().empty())
       return;
-    evalBlock(funcOp.getBody().front(), /*recordDots=*/true);
+    if (funcOp.getBody().hasOneBlock()) {
+      evalBlock(funcOp.getBody().front(), /*recordDots=*/true);
+      return;
+    }
+
+    Block *entry = &funcOp.getBody().front();
+    SmallVector<Block *, 8> rpo;
+    DenseMap<Block *, unsigned> rpoIdx;
+    {
+      llvm::ReversePostOrderTraversal<Block *> rpot(entry);
+      for (Block *b : rpot) {
+        rpoIdx[b] = rpo.size();
+        rpo.push_back(b);
+      }
+    }
+
+    auto updateBlockArgs = [&](Block *b, int iter) -> bool {
+      if (b == entry || b->getNumArguments() == 0)
+        return false;
+      unsigned curIdx = rpoIdx.lookup(b);
+      bool changed = false;
+      for (BlockArgument arg : b->getArguments()) {
+        AbstractVal joined = stateMap.count(arg)
+                                 ? getState(arg)
+                                 : AbstractVal{DeadState::Bot};
+        for (Block *pred : b->getPredecessors()) {
+          if (!rpoIdx.count(pred))
+            continue;
+          auto br = dyn_cast<BranchOpInterface>(pred->getTerminator());
+          if (!br) {
+            joined = AbstractVal{DeadState::Unknown};
+            break;
+          }
+          for (unsigned s = 0, e = br->getNumSuccessors(); s < e; ++s) {
+            if (br->getSuccessor(s) != b)
+              continue;
+            SuccessorOperands succOps = br.getSuccessorOperands(s);
+            unsigned idx = arg.getArgNumber();
+            if (idx < succOps.getProducedOperandCount() || !succOps[idx]) {
+              joined = AbstractVal{DeadState::Unknown};
+            } else {
+              Value incoming = succOps[idx];
+              if (iter == 0 && rpoIdx.count(incoming.getParentBlock()) &&
+                  rpoIdx.lookup(incoming.getParentBlock()) >= curIdx)
+                continue;
+              joined = latticeJoin(joined, getState(incoming));
+            }
+          }
+        }
+        if (joined.state == DeadState::Bot)
+          joined.state = DeadState::Unknown;
+        changed |= updateState(arg, joined);
+      }
+      return changed;
+    };
+
+    bool converged = false;
+    for (int iter = 0; iter < 8; ++iter) {
+      bool iterChanged = false;
+      for (Block *b : rpo) {
+        iterChanged |= updateBlockArgs(b, iter);
+        iterChanged |= evalBlock(*b, /*recordDots=*/false);
+      }
+      if (!iterChanged) {
+        converged = true;
+        break;
+      }
+    }
+    if (!converged) {
+      for (Block *b : rpo) {
+        if (b == entry)
+          continue;
+        for (BlockArgument arg : b->getArguments())
+          updateState(arg, AbstractVal{DeadState::Unknown});
+      }
+      for (Block *b : rpo)
+        evalBlock(*b, /*recordDots=*/false);
+    }
+    for (Block *b : rpo)
+      evalBlock(*b, /*recordDots=*/true);
   }
 
   AbstractVal getState(Value v) const {
@@ -697,6 +822,8 @@ public:
     unk.state = DeadState::Unknown;
     if (isNonPositiveFloatConst(v))
       unk.isNonPosConst = true;
+    if (isNegInfConst(v))
+      unk.isNegInfConst = true;
     return unk;
   }
 
@@ -711,8 +838,21 @@ private:
 
   AbstractVal transferMul(const AbstractVal &l, Value lhsVal,
                           const AbstractVal &r, Value rhsVal) {
-    bool lNonFinite = isKnownNonFiniteConst(lhsVal);
-    bool rNonFinite = isKnownNonFiniteConst(rhsVal);
+    bool lNonFinite = isKnownNonFiniteConst(lhsVal) ||
+                      l.state == DeadState::DeadNegInf;
+    bool rNonFinite = isKnownNonFiniteConst(rhsVal) ||
+                      r.state == DeadState::DeadNegInf;
+    auto isPosNormalConst = [](Value v) {
+      if (auto apf = getSplatFloatConstant(v))
+        return apf->isNormal() && !apf->isNegative();
+      return false;
+    };
+    if (l.state == DeadState::DeadNegInf && l.mask.isValid() &&
+        !l.mask.isWildcardZero && isPosNormalConst(rhsVal))
+      return l;
+    if (r.state == DeadState::DeadNegInf && r.mask.isValid() &&
+        !r.mask.isWildcardZero && isPosNormalConst(lhsVal))
+      return r;
     if (l.state == DeadState::DeadZero && l.mask.isValid() &&
         !l.mask.isWildcardZero && r.state != DeadState::DeadDirty &&
         !rNonFinite) {
@@ -740,18 +880,33 @@ private:
     }
     if (l.mask.isValid() && !l.mask.isWildcardZero && r.mask.isValid() &&
         !r.mask.isWildcardZero) {
+      if (l.state == DeadState::DeadNegInf || r.state == DeadState::DeadNegInf) {
+        AbstractVal res = latticeJoin(l, r);
+        if (res.state != DeadState::Unknown)
+          res.state = DeadState::DeadDirty;
+        return res;
+      }
       return latticeJoin(l, r);
     }
     if (l.mask.isValid() && !l.mask.isWildcardZero &&
-        l.state != DeadState::Unknown)
-      return l;
+        l.state != DeadState::Unknown) {
+      AbstractVal res = l;
+      if (res.state == DeadState::DeadNegInf)
+        res.state = DeadState::DeadDirty;
+      return res;
+    }
     if (r.mask.isValid() && !r.mask.isWildcardZero &&
-        r.state != DeadState::Unknown)
-      return r;
+        r.state != DeadState::Unknown) {
+      AbstractVal res = r;
+      if (res.state == DeadState::DeadNegInf)
+        res.state = DeadState::DeadDirty;
+      return res;
+    }
     return AbstractVal{DeadState::Unknown};
   }
 
-  AbstractVal transferAddSub(const AbstractVal &l, const AbstractVal &r) {
+  AbstractVal transferAddSub(const AbstractVal &l, const AbstractVal &r,
+                             bool isSub) {
     if (l.state == DeadState::DeadZero && r.state == DeadState::DeadZero) {
       if (l.isWildcardZero())
         return r;
@@ -764,18 +919,50 @@ private:
         return res;
       }
     }
-    if (l.isWildcardZero() && r.mask.isValid() && !r.mask.isWildcardZero)
+    // (-inf) - 0.0 = -inf, (-inf) + 0.0 = -inf, (-inf) + (-inf) = -inf;
+    // (-inf) - (-inf) = NaN (DeadDirty).
+    if (l.state == DeadState::DeadNegInf && l.mask.isValid() &&
+        !l.mask.isWildcardZero) {
+      if (r.isWildcardZero() ||
+          (r.state == DeadState::DeadZero && masksEquivalent(l.mask, r.mask)))
+        return l;
+      if (r.state == DeadState::DeadNegInf && masksEquivalent(l.mask, r.mask)) {
+        AbstractVal res;
+        res.mask = l.mask;
+        res.state = isSub ? DeadState::DeadDirty : DeadState::DeadNegInf;
+        return res;
+      }
+    }
+    if (!isSub && r.state == DeadState::DeadNegInf && r.mask.isValid() &&
+        !r.mask.isWildcardZero) {
+      if (l.isWildcardZero() ||
+          (l.state == DeadState::DeadZero && masksEquivalent(l.mask, r.mask)))
+        return r;
+    }
+    if (l.isWildcardZero() && r.mask.isValid() && !r.mask.isWildcardZero) {
+      if (isSub && r.state == DeadState::DeadNegInf) {
+        AbstractVal res = r;
+        res.state = DeadState::DeadResurrected; // 0 - (-inf) = +inf
+        return res;
+      }
       return r;
+    }
     if (r.isWildcardZero() && l.mask.isValid() && !l.mask.isWildcardZero)
       return l;
     if (l.mask.isValid() && !l.mask.isWildcardZero && r.mask.isValid() &&
-        !r.mask.isWildcardZero && masksEquivalent(l.mask, r.mask))
-      return latticeJoin(l, r);
+        !r.mask.isWildcardZero && masksEquivalent(l.mask, r.mask)) {
+      AbstractVal joined = latticeJoin(l, r);
+      if (l.state == DeadState::DeadNegInf || r.state == DeadState::DeadNegInf)
+        joined.state = DeadState::DeadDirty;
+      return joined;
+    }
 
     auto resurrectSide = [](const AbstractVal &side) -> AbstractVal {
       AbstractVal res = side;
       if (res.state == DeadState::DeadZero)
         res.state = DeadState::DeadResurrected;
+      else if (res.state == DeadState::DeadNegInf)
+        res.state = DeadState::DeadDirty;
       return res;
     };
     if (l.mask.isValid() && !l.mask.isWildcardZero &&
@@ -819,6 +1006,60 @@ private:
       return changed;
     }
 
+    // 1b. scf.while (fixpoint over before/after block arguments)
+    if (auto whileOp = dyn_cast<scf::WhileOp>(op)) {
+      bool changed = false;
+      Block &beforeBlock = whileOp.getBefore().front();
+      Block &afterBlock = whileOp.getAfter().front();
+      auto inits = whileOp.getInits();
+      auto beforeArgs = beforeBlock.getArguments();
+      auto afterArgs = afterBlock.getArguments();
+      for (size_t i = 0; i < beforeArgs.size() && i < inits.size(); ++i)
+        changed |= updateState(beforeArgs[i], getState(inits[i]));
+      bool converged = false;
+      for (int iter = 0; iter < 8; ++iter) {
+        bool iterChanged = evalBlock(beforeBlock, /*recordDots=*/false);
+        auto condOp = cast<scf::ConditionOp>(beforeBlock.getTerminator());
+        auto condArgs = condOp.getArgs();
+        for (size_t i = 0; i < afterArgs.size() && i < condArgs.size(); ++i) {
+          AbstractVal joined =
+              latticeJoin(getState(afterArgs[i]), getState(condArgs[i]));
+          iterChanged |= updateState(afterArgs[i], joined);
+        }
+        iterChanged |= evalBlock(afterBlock, /*recordDots=*/false);
+        auto yieldOp = cast<scf::YieldOp>(afterBlock.getTerminator());
+        for (size_t i = 0;
+             i < beforeArgs.size() && i < yieldOp.getNumOperands(); ++i) {
+          AbstractVal joined = latticeJoin(getState(beforeArgs[i]),
+                                           getState(yieldOp.getOperand(i)));
+          iterChanged |= updateState(beforeArgs[i], joined);
+        }
+        changed |= iterChanged;
+        if (!iterChanged) {
+          converged = true;
+          break;
+        }
+      }
+      if (!converged) {
+        for (BlockArgument arg : beforeArgs)
+          updateState(arg, AbstractVal{DeadState::Unknown});
+        for (BlockArgument arg : afterArgs)
+          updateState(arg, AbstractVal{DeadState::Unknown});
+        evalBlock(beforeBlock, /*recordDots=*/false);
+        evalBlock(afterBlock, /*recordDots=*/false);
+      }
+      if (recordDots) {
+        evalBlock(beforeBlock, /*recordDots=*/true);
+        evalBlock(afterBlock, /*recordDots=*/true);
+      }
+      auto condOp = cast<scf::ConditionOp>(beforeBlock.getTerminator());
+      auto condArgs = condOp.getArgs();
+      for (size_t i = 0; i < whileOp.getNumResults() && i < condArgs.size();
+           ++i)
+        changed |= updateState(whileOp.getResult(i), getState(condArgs[i]));
+      return changed;
+    }
+
     // 2. scf.if
     if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
       bool changed = evalBlock(*ifOp.thenBlock(), recordDots);
@@ -851,6 +1092,7 @@ private:
       } else {
         res.state = DeadState::Unknown;
         res.isNonPosConst = isNonPositiveFloatConst(op->getResult(0));
+        res.isNegInfConst = isNegInfConst(op->getResult(0));
       }
       return updateState(op->getResult(0), res);
     }
@@ -862,9 +1104,12 @@ private:
         RowMaskDesc mu = extractRowMask(loadOp.getMask());
         if (mu.isValid()) {
           res.mask = mu;
-          res.state = (loadOp.getOther() && isExactPositiveZero(loadOp.getOther()))
-                          ? DeadState::DeadZero
-                          : DeadState::DeadDirty;
+          if (loadOp.getOther() && isExactPositiveZero(loadOp.getOther()))
+            res.state = DeadState::DeadZero;
+          else if (loadOp.getOther() && isNegInfConst(loadOp.getOther()))
+            res.state = DeadState::DeadNegInf;
+          else
+            res.state = DeadState::DeadDirty;
           return updateState(loadOp.getResult(), res);
         }
       }
@@ -966,16 +1211,19 @@ private:
       return updateState(dotScaled.getResult(), out);
     }
 
-    // 10. exp / exp2 (f(0) = 1 != 0 -> DeadResurrected)
+    // 10. exp / exp2 (f(0) = 1 != 0 -> DeadResurrected; f(-inf) = +0.0 -> DeadZero)
     if (isExpOrExp2Op(op)) {
       AbstractVal in = getState(op->getOperand(0));
       AbstractVal res;
       if (in.mask.isValid() && !in.mask.isWildcardZero &&
           in.state != DeadState::Unknown) {
         res = in;
-        res.state = (in.state == DeadState::DeadDirty)
-                        ? DeadState::DeadDirty
-                        : DeadState::DeadResurrected;
+        if (in.state == DeadState::DeadNegInf && !assumesNoInfinity(op))
+          res.state = DeadState::DeadZero;
+        else
+          res.state = (in.state == DeadState::DeadDirty)
+                          ? DeadState::DeadDirty
+                          : DeadState::DeadResurrected;
       } else {
         res.state = DeadState::Unknown;
       }
@@ -1060,19 +1308,24 @@ private:
     if (isa<arith::AddFOp, arith::SubFOp>(op)) {
       return updateState(op->getResult(0),
                          transferAddSub(getState(op->getOperand(0)),
-                                        getState(op->getOperand(1))));
+                                        getState(op->getOperand(1)),
+                                        isa<arith::SubFOp>(op)));
     }
     if (auto fmaOp = dyn_cast<math::FmaOp>(op)) {
       AbstractVal prod = transferMul(getState(fmaOp.getA()), fmaOp.getA(),
                                      getState(fmaOp.getB()), fmaOp.getB());
       return updateState(fmaOp.getResult(),
-                         transferAddSub(prod, getState(fmaOp.getC())));
+                         transferAddSub(prod, getState(fmaOp.getC()),
+                                        /*isSub=*/false));
     }
 
-    // 15. Zero-preserving unary ops (f(0) = 0)
+    // 15. Zero-preserving unary ops (f(0) = 0; f(-inf) is not -inf)
     if (isa<math::TanhOp, math::ErfOp, math::SinOp, math::SinhOp, math::AtanOp,
             math::AbsFOp, arith::NegFOp, math::SqrtOp, PreciseSqrtOp>(op)) {
-      return updateState(op->getResult(0), getState(op->getOperand(0)));
+      AbstractVal in = getState(op->getOperand(0));
+      if (in.state == DeadState::DeadNegInf)
+        in.state = DeadState::DeadDirty;
+      return updateState(op->getResult(0), in);
     }
     if (auto ext = dyn_cast<ExternElementwiseOp>(op)) {
       if (ext.getPure() && ext->getNumOperands() >= 1) {
@@ -1094,7 +1347,8 @@ private:
               transferMul(getState(ext->getOperand(0)), ext->getOperand(0),
                           getState(ext->getOperand(1)), ext->getOperand(1));
           return updateState(ext.getResult(),
-                             transferAddSub(prod, getState(ext->getOperand(2))));
+                             transferAddSub(prod, getState(ext->getOperand(2)),
+                                            /*isSub=*/false));
         }
       }
       return updateState(ext.getResult(), AbstractVal{DeadState::Unknown});
@@ -1108,10 +1362,28 @@ private:
       bool isMax = isa<arith::MaximumFOp, arith::MaxNumFOp>(op);
       AbstractVal res;
       if (isMax) {
+        if (l.state == DeadState::DeadNegInf && l.mask.isValid() &&
+            !l.mask.isWildcardZero &&
+            (r.isNegInfConst || (r.state == DeadState::DeadNegInf &&
+                                 masksEquivalent(l.mask, r.mask)))) {
+          res.state = DeadState::DeadNegInf;
+          res.mask = l.mask;
+          return updateState(op->getResult(0), res);
+        }
+        if (r.state == DeadState::DeadNegInf && r.mask.isValid() &&
+            !r.mask.isWildcardZero &&
+            (l.isNegInfConst || (l.state == DeadState::DeadNegInf &&
+                                 masksEquivalent(l.mask, r.mask)))) {
+          res.state = DeadState::DeadNegInf;
+          res.mask = r.mask;
+          return updateState(op->getResult(0), res);
+        }
         if (l.state == DeadState::DeadZero && l.mask.isValid() &&
             !l.mask.isWildcardZero &&
             (r.isWildcardZero() || r.isNonPosConst ||
              (r.state == DeadState::DeadZero &&
+              masksEquivalent(l.mask, r.mask)) ||
+             (r.state == DeadState::DeadNegInf &&
               masksEquivalent(l.mask, r.mask)))) {
           res.state = DeadState::DeadZero;
           res.mask = l.mask;
@@ -1121,6 +1393,8 @@ private:
             !r.mask.isWildcardZero &&
             (l.isWildcardZero() || l.isNonPosConst ||
              (l.state == DeadState::DeadZero &&
+              masksEquivalent(l.mask, r.mask)) ||
+             (l.state == DeadState::DeadNegInf &&
               masksEquivalent(l.mask, r.mask)))) {
           res.state = DeadState::DeadZero;
           res.mask = r.mask;
@@ -1168,10 +1442,92 @@ private:
       Value cond = selOp.getCondition();
       Value tv = selOp.getTrueValue();
       Value fv = selOp.getFalseValue();
+      // `-inf` guard on a DeadNegInf row vector (e.g. `select(m > -inf, m, 0.0)`
+      // or `select(m == -inf, 0.0, p)`): dead rows evaluate statically to 0.0.
+      {
+        Value cmpVal = stripRowShapeWrapper(cond);
+        if (auto bcast = cmpVal.getDefiningOp<BroadcastOp>()) {
+          auto sTy = dyn_cast<RankedTensorType>(bcast.getSrc().getType());
+          auto dTy = dyn_cast<RankedTensorType>(bcast.getType());
+          if (sTy && dTy && sTy.getRank() == 2 && dTy.getRank() == 2 &&
+              sTy.getShape()[0] == dTy.getShape()[0] && sTy.getShape()[1] == 1)
+            cmpVal = stripRowShapeWrapper(bcast.getSrc());
+        }
+        if (auto cmp = cmpVal.getDefiningOp<arith::CmpFOp>()) {
+          auto pred = cmp.getPredicate();
+          Value lhs = cmp.getLhs(), rhs = cmp.getRhs();
+          Value xVal;
+          bool trueOnNegInf = false, falseOnNegInf = false;
+          auto evalNegInf = [&](arith::CmpFPredicate p, bool swapped) {
+            if (swapped) {
+              switch (p) {
+              case arith::CmpFPredicate::OLT: p = arith::CmpFPredicate::OGT; break;
+              case arith::CmpFPredicate::OLE: p = arith::CmpFPredicate::OGE; break;
+              case arith::CmpFPredicate::OGT: p = arith::CmpFPredicate::OLT; break;
+              case arith::CmpFPredicate::OGE: p = arith::CmpFPredicate::OLE; break;
+              case arith::CmpFPredicate::ULT: p = arith::CmpFPredicate::UGT; break;
+              case arith::CmpFPredicate::ULE: p = arith::CmpFPredicate::UGE; break;
+              case arith::CmpFPredicate::UGT: p = arith::CmpFPredicate::ULT; break;
+              case arith::CmpFPredicate::UGE: p = arith::CmpFPredicate::ULE; break;
+              default: break;
+              }
+            }
+            switch (p) {
+            case arith::CmpFPredicate::OEQ:
+            case arith::CmpFPredicate::UEQ:
+            case arith::CmpFPredicate::OLE:
+            case arith::CmpFPredicate::ULE:
+              trueOnNegInf = true;
+              break;
+            case arith::CmpFPredicate::ONE:
+            case arith::CmpFPredicate::UNE:
+            case arith::CmpFPredicate::OGT:
+            case arith::CmpFPredicate::UGT:
+            case arith::CmpFPredicate::OLT:
+            case arith::CmpFPredicate::ULT:
+              falseOnNegInf = true;
+              break;
+            default:
+              break;
+            }
+          };
+          if (isNegInfConst(rhs)) {
+            xVal = lhs;
+            evalNegInf(pred, /*swapped=*/false);
+          } else if (isNegInfConst(lhs)) {
+            xVal = rhs;
+            evalNegInf(pred, /*swapped=*/true);
+          }
+          if (xVal) {
+            AbstractVal xSt = getState(xVal);
+            if (xSt.state == DeadState::DeadNegInf && xSt.mask.isValid() &&
+                !xSt.mask.isWildcardZero) {
+              if (trueOnNegInf && isExactPositiveZero(tv)) {
+                AbstractVal res;
+                res.state = DeadState::DeadZero;
+                res.mask = xSt.mask;
+                return updateState(selOp.getResult(), res);
+              }
+              if (falseOnNegInf && isExactPositiveZero(fv)) {
+                AbstractVal res;
+                res.state = DeadState::DeadZero;
+                res.mask = xSt.mask;
+                return updateState(selOp.getResult(), res);
+              }
+            }
+          }
+        }
+      }
       RowMaskDesc condMu = extractRowMask(cond);
       if (condMu.isValid() && isExactPositiveZero(fv)) {
         AbstractVal res;
         res.state = DeadState::DeadZero;
+        res.mask = condMu;
+        return updateState(selOp.getResult(), res);
+      }
+      if (condMu.isValid() && isNegInfConst(fv)) {
+        AbstractVal res;
+        res.state = DeadState::DeadNegInf;
         res.mask = condMu;
         return updateState(selOp.getResult(), res);
       }
@@ -1215,8 +1571,13 @@ private:
                         arith::MinimumFOp, arith::MinNumFOp>(comb);
         for (auto [src, res] : llvm::zip(redOp.getSrcs(), redOp.getResults())) {
           AbstractVal st = getState(src);
-          if (!zeroPreserving && st.state == DeadState::DeadZero &&
-              !st.mask.isWildcardZero)
+          if (st.state == DeadState::DeadNegInf &&
+              !(comb && isa<arith::MaximumFOp, arith::MaxNumFOp,
+                            arith::MinimumFOp, arith::MinNumFOp,
+                            arith::AddFOp>(comb)))
+            st.state = DeadState::DeadDirty;
+          else if (!zeroPreserving && st.state == DeadState::DeadZero &&
+                   !st.mask.isWildcardZero)
             st.state = DeadState::DeadResurrected;
           changed |= updateState(res, st);
         }
@@ -1236,7 +1597,7 @@ private:
   bool evalBlock(Block &block, bool recordDots) {
     bool changed = false;
     for (Operation &op : block) {
-      if (isa<scf::YieldOp, ReturnOp>(op))
+      if (isa<scf::YieldOp, scf::ConditionOp, ReturnOp>(op))
         continue;
       changed |= evalOp(&op, recordDots);
     }
@@ -1289,8 +1650,25 @@ static bool hasObservableCombiner(Region &region, DenseSet<Region *> &visited) {
       .wasInterrupted();
 }
 
+static bool maskStrictlyDominatesBlock(const RowMaskDesc &mu, Block *block,
+                                       DominanceInfo &domInfo) {
+  if (!mu.isValid() || mu.isWildcardZero || !block)
+    return false;
+  auto domVal = [&](Value v) {
+    return !v || domInfo.properlyDominates(v.getParentBlock(), block);
+  };
+  if (mu.isTMA())
+    return domVal(mu.tmaShapeM) && domVal(mu.tmaOffsM);
+  for (Value c : mu.rowConjuncts) {
+    if (!domVal(c))
+      return false;
+  }
+  return true;
+}
+
 static SafetyVerdict
 checkDeadRowsDiscarded(Value rootVal, const RowMaskDesc &mu,
+                       DominanceInfo &domInfo,
                        DenseSet<Operation *> *affectedDots = nullptr,
                        bool injectInf = false) {
   if (!mu.isValid() || mu.isWildcardZero)
@@ -1466,6 +1844,15 @@ checkDeadRowsDiscarded(Value rootVal, const RowMaskDesc &mu,
         }
         return {false, "loop_bound_use"};
       }
+      if (auto br = dyn_cast<BranchOpInterface>(user)) {
+        if (auto targetArg = br.getSuccessorBlockArgument(opIdx)) {
+          if (!maskStrictlyDominatesBlock(mu, targetArg->getOwner(), domInfo))
+            return {false, "cfg_branch_mask_not_dominating"};
+          enqueue(*targetArg);
+          continue;
+        }
+        return {false, "cfg_branch_cond_use"};
+      }
 
       // 8. Row-preserving shape ops
       if (auto exp = dyn_cast<ExpandDimsOp>(user)) {
@@ -1625,8 +2012,8 @@ static bool isDeadRowNonPos(Value v, const DeadLaneAnalysis &analysis,
   if (!v || depth > 8)
     return false;
   AbstractVal st = analysis.getState(v);
-  if (st.state == DeadState::DeadZero && st.mask.isValid() &&
-      !st.mask.isWildcardZero) {
+  if ((st.state == DeadState::DeadZero || st.state == DeadState::DeadNegInf) &&
+      st.mask.isValid() && !st.mask.isWildcardZero) {
     outMask = st.mask;
     return true;
   }
@@ -1680,9 +2067,15 @@ static bool isDeadRowNonPos(Value v, const DeadLaneAnalysis &analysis,
       return isDeadRowNonPos(mulOp.getRhs(), analysis, outMask, depth + 1);
   }
   if (auto sel = dyn_cast<arith::SelectOp>(def)) {
-    if (isNonPositiveFloatConst(sel.getFalseValue()) &&
-        isDeadRowNonPos(sel.getTrueValue(), analysis, outMask, depth + 1))
-      return true;
+    if (isNonPositiveFloatConst(sel.getFalseValue())) {
+      if (isDeadRowNonPos(sel.getTrueValue(), analysis, outMask, depth + 1))
+        return true;
+      RowMaskDesc condMu = extractRowMask(sel.getCondition());
+      if (condMu.isValid() && !condMu.isWildcardZero) {
+        outMask = condMu;
+        return true;
+      }
+    }
     if (isNonPositiveFloatConst(sel.getTrueValue()) &&
         isDeadRowNonPos(sel.getFalseValue(), analysis, outMask, depth + 1))
       return true;
@@ -1807,10 +2200,10 @@ struct DefaultPropResult {
   std::string rewriteLoc;
 
   bool checkSite(Value candidate, const RowMaskDesc &candidateMask,
-                 bool injectInf = false) {
+                 DominanceInfo &domInfo, bool injectInf = false) {
     affectedDots.clear();
-    return checkDeadRowsDiscarded(candidate, candidateMask, &affectedDots,
-                                  injectInf)
+    return checkDeadRowsDiscarded(candidate, candidateMask, domInfo,
+                                  &affectedDots, injectInf)
         .discarded;
   }
 };
@@ -2025,7 +2418,7 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
       return false;
     if (!isMaskInvariantInLoop(mu, forOp) || !maskDominatesOp(mu, forOp, domInfo))
       return false;
-    if (!out.checkSite(arg, mu))
+    if (!out.checkSite(arg, mu, domInfo))
       return false;
 
     out.site = arg;
@@ -2091,7 +2484,8 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
         scaledFill ? scaledFill : getDemandFill(val.getType(), demand);
     if (!fill)
       return false;
-    if (!out.checkSite(loadOp.getResult(), mu, fill.getValue().isInfinity()))
+    if (!out.checkSite(loadOp.getResult(), mu, domInfo,
+                       fill.getValue().isInfinity()))
       return false;
 
     out.fill = fill;
@@ -2113,7 +2507,8 @@ static bool tryDefaultPropRec(Value val, DeadDemand demand,
           scaledFill ? scaledFill : getDemandFill(val.getType(), demand);
       if (fill && mu.isValid() && !mu.isWildcardZero &&
           !alreadySatisfiesDemand(fv, demand, scaledFill) &&
-          out.checkSite(selOp.getResult(), mu, fill.getValue().isInfinity())) {
+          out.checkSite(selOp.getResult(), mu, domInfo,
+                        fill.getValue().isInfinity())) {
         out.fill = fill;
         out.site = val;
         out.mask = mu;
@@ -2611,7 +3006,7 @@ struct DeadLaneDefaultPropPass
       }
 
       if (stA.mask.isValid() && !stA.mask.isWildcardZero) {
-        SafetyVerdict safety = checkDeadRowsDiscarded(dotRes, stA.mask);
+        SafetyVerdict safety = checkDeadRowsDiscarded(dotRes, stA.mask, domInfo);
         if (!safety.discarded) {
           emitDiagnosticJSON(funcOp, tileM, tileN, tileK, stA.mask, stA.state,
                              "UNSAFE", safety.reason, "keep_unsafe",
